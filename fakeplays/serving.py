@@ -88,14 +88,15 @@ def arrival_times(rate, duration_s, process="poisson", seed=0):
 
 
 def run(rate, duration_s, policy="static", workers=4, cheap=None, full=None, requests=None,
-        high_ms=50.0, low_ms=10.0, max_queue=None, process="poisson", seed=0):
+        high_ms=50.0, low_ms=10.0, max_queue=None, process="poisson", seed=0, detail=False):
     """Serve an open-loop stream at ``rate`` requests/s for ``duration_s`` and summarize it.
 
     ``policy`` is ``"static"`` (always the full scorer) or ``"backpressure"`` (cheap scorer while
     queueing delay is above ``high_ms``, back to full below ``low_ms``). ``requests`` is the list
     of items handed to the scorers (default: the request index). ``max_queue`` drops arrivals
     when the queue is that long (default: never drop). Every scheduled request is served before
-    returning, so an overloaded run takes longer than ``duration_s``.
+    returning, so an overloaded run takes longer than ``duration_s``. With ``detail``, the result
+    also holds ``used_full``: per request, whether the full scorer served it (False if dropped).
     """
     if policy not in ("static", "backpressure"):
         raise ValueError(f"unknown policy {policy!r}")
@@ -154,7 +155,7 @@ def run(rate, duration_s, policy="static", workers=4, cheap=None, full=None, req
     served = ~np.isnan(done)
     lat_ms = (done[served] - intended[served]) * 1000
     elapsed = (done[served].max() - start) if served.any() else duration_s
-    return {
+    summary = {
         "policy": policy, "workers": workers, "offered_rps": rate, "requests": n,
         "sent_rps": n / duration_s,  # the Poisson draw's realized rate
         "achieved_rps": float(served.sum() / elapsed),
@@ -163,6 +164,9 @@ def run(rate, duration_s, policy="static", workers=4, cheap=None, full=None, req
         "full_share": float(used_full[served].mean()) if served.any() else float("nan"),
         "max_queue": state["max_queue"], "dropped": state["dropped"],
     }
+    if detail:
+        summary["used_full"] = used_full & served
+    return summary
 
 
 def capacity(workers=4, full=None, seconds=1.0):

@@ -77,3 +77,12 @@ def test_one_class_test_period_is_rejected(two_months):
         is_injected=False, campaign_id=None, campaign_track=False, level=None)])
     with pytest.raises(ValueError):
         split(labeled, split_at=SPLIT_AT)
+
+
+def test_bert_variant_adds_rows(two_months):
+    pytest.importorskip("torch")
+    labeled = inject_monthly(two_months, "crude", n_campaigns=3, streams_per_campaign=150, seed=1)
+    table = evaluate(labeled, seed=0, split_at=SPLIT_AT, bert=True).set_index("scorer")
+    assert {"textual_bert", "combined_bert"} <= set(table.index)
+    assert table.loc["textual_bert", "ablation"]
+    assert table.loc["textual_bert", "average_precision"] > table["test_bots"].iloc[0] / table["test_accounts"].iloc[0]

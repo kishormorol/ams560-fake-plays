@@ -8,12 +8,15 @@ checks whether the injections are too easy to spot.
 | Module | What it does |
 |---|---|
 | `fakeplays/data.py` | Loads a time window of Last.fm-1K, dropping (and counting) malformed rows |
-| `fakeplays/inject.py` | Adds bot campaigns at `crude` / `medium` / `subtle` / `mixed`, plus generated track and artist titles |
+| `fakeplays/inject.py` | Adds bot campaigns at `crude` / `medium` / `subtle` / `mixed` / `llm`, plus generated track and artist titles |
 | `fakeplays/dilution.py` | Dollars each campaign diverts under pro-rata payout, checked against direct payouts |
 | `fakeplays/discriminator.py` | Benchmark-validity test: can a classifier tell injected plays from real ones? |
 | `fakeplays/run.py` | Runs all of the above and writes `out/` |
 | `fakeplays/detector.py` | D2: behavioral, textual and combined account-month scorers; Sep train, Oct test (`python -m fakeplays.detector --seeds 3`) |
 | `fakeplays/review.py` | D3: reviewer-budget policies (`top_combined` baseline vs `joint_uncertainty`) over D2's scores |
+| `fakeplays/full.py` | D1 over the whole file, one quarter at a time (`python -m fakeplays.full`) |
+| `fakeplays/bert.py` | DistilBERT title model, the transformer textual variant of D2 (`--bert`) |
+| `fakeplays/live.py` | D4 with D2's fitted models: latency, recall under load, CIs, trigger sweep (`python -m fakeplays.live`) |
 | `fakeplays/serving.py` | D4 (reduced): open-loop load test of a threaded scorer pool with latency backpressure (`python -m fakeplays.serving`) |
 
 ## Data
@@ -125,11 +128,53 @@ Backpressure bounds p99 near its 50 ms trigger by serving 40% of requests with t
 scorer. Given D2, that costs almost no recall today (behavioral-only AP 0.536 vs combined 0.535 on
 subtle); it will cost more once the textual signal carries information.
 
+**D4 with the real models** (`python -m fakeplays.live`, mixed level, 5 runs of 5 s per cell, mean ± 95% CI).
+The cheap scorer is D2's behavioral model (3.5 ms per request), the full scorer the whole stacked
+detector (17.2 ms). Capacity is 77 requests/s. Recall uses each scorer's own 1%-FPR threshold.
+
+| Load | Policy | p99 (ms) | Full share | Bot recall | Stream recall |
+|---|---|---|---|---|---|
+| 0.5× | static / backpressure | 163 ± 32 / 140 ± 25 | 1.00 / 0.95 | 0.95 / 0.92 | 0.99 / 0.96 |
+| 0.9× | static / backpressure | 1,773 ± 818 / 173 ± 14 | 1.00 / 0.55 | 0.96 / 0.78 | 0.98 / 0.81 |
+| 1.2× | static / backpressure | 7,662 ± 3,443 / 286 ± 100 | 1.00 / 0.23 | 0.96 / 0.65 | 0.99 / 0.69 |
+| 1.5× | static / backpressure | 9,570 ± 1,992 / 1,099 ± 2,130 | 1.00 / 0.10 | 0.96 / 0.58 | 0.99 / 0.62 |
+| 2.0× | static / backpressure | 19,675 ± 3,407 / 1,326 ± 1,474 | 1.00 / 0.01 | 0.96 / 0.55 | 0.98 / 0.57 |
+
+On `mixed` the fallback drops the textual half of the detector, so backpressure now costs real
+recall. Python threads contend for the GIL, so p99 is already 163 ms at half load and even the cheap
+path falls behind at 1.5×. The trigger sweep (10–200 ms at 1.5×) changed nothing outside the CIs.
+Static recall counts scores that arrive 10–20 s late; recall within a deadline is not measured yet.
+
+## Full scale (2026-10-26)
+
+`python -m fakeplays.full` splits the file by quarter in one chunked pass, then runs D1 per quarter
+(campaigns sized at 0.47% of the quarter's plays, one seed and split). It covered 19,076,903 of
+19,150,868 plays in 17 quarters (2005Q2–2009Q2); 2005Q1 (73,963 plays) and two stray timestamps were
+skipped. Results are in `out/full/quarters.csv`.
+
+| Level | Dilution share | Base rate | Discriminator AP mean (min–max) | ROC-AUC |
+|---|---|---|---|---|
+| crude | 0.47% | 0.045 | 1.000 (0.992–1.000) | 1.000 |
+| medium | 0.47% | 0.063 | 0.982 (0.753–1.000) | 0.999 |
+| subtle | 0.45% | 0.266 | 0.333 (0.145–0.426) | 0.508 |
+| mixed | 0.46% | 0.180 | 0.370 (0.112–0.701) | 0.576 |
+
+## LLM-generated titles (2026-10-26)
+
+`llm` = `subtle` behavior with titles from `fakeplays/resources/llm_titles.txt`, a pool Claude wrote
+for this purpose (provenance in the file header). Each month draws from its own half of the pool,
+so test titles never appear in training. D2, mean of 3 seeds (base rate about 0.19):
+
+| Scorer | AP | ROC-AUC | Recall at 1% FPR | Stream recall at 1% FPR |
+|---|---|---|---|---|
+| behavioral | 0.513 | 0.832 | 0.112 | 0.198 |
+| textual | 0.269 | 0.635 | 0.004 | 0.017 |
+| combined | 0.502 | 0.798 | 0.109 | 0.309 |
+
+The text model finds a weak style signal in LLM titles (ROC-AUC 0.64; 0.60 without stylometry).
+That is too weak for recall at 1% FPR, but stacking it lifts the share of fake streams caught.
+
 ## Not in D1 yet
 
-- LLM-generated titles (the strongest textual adversary, evaluation plan §3.7). The three title
-  generators are template, word shuffle and word-level Markov chain.
 - Bots hijacking real accounts. Subtle bots copy a real user's behavior but are new accounts.
-- The full-scale run on all 19M plays.
-- A chronological train/test split for D2. The discriminator splits by user, which is the right
-  check for fingerprinting, not for detector evaluation.
+- D2–D4 at full scale (D1 runs on the whole file; the detector runs on Sep–Oct 2008).

@@ -14,15 +14,20 @@ Three subtlety levels vary the behavioral and the textual signal together:
 - ``mixed``  — the complementarity test: campaigns alternate between ``subtle`` behavior with
   ``crude`` titles and ``medium`` behavior with ``subtle`` titles (see ``MIXED``), so each
   signal alone can catch only half of them.
+- ``llm``    — ``subtle`` behavior with titles from a pool an LLM wrote (``resources/llm_titles.txt``),
+  so the text is the only thing that could give the bots away.
 
 Every injected row carries ``is_injected=True``, its ``campaign_id`` and ``level``; real rows
 carry ``is_injected=False``. Bot and campaign ids never collide with real ids.
 """
 
+from functools import lru_cache
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
-LEVELS = ("crude", "medium", "subtle", "mixed")
+LEVELS = ("crude", "medium", "subtle", "mixed", "llm")
 
 # Behavior per level: bots per campaign and the share of their plays that are campaign tracks.
 # These are design choices for the subtlety sweep, not measurements. ``subtle`` takes both from
@@ -34,6 +39,7 @@ PROFILES = {
 }
 # ``mixed`` campaigns as (behavior level, title level): even-numbered campaigns take the first.
 MIXED = (("subtle", "crude"), ("medium", "subtle"))
+LLM_TITLES = Path(__file__).parent / "resources" / "llm_titles.txt"
 MIN_TEMPLATE_PLAYS = 20  # real users with fewer plays in the slice are not copied
 
 _TEMPLATE_WORDS = ["Lofi", "Chill", "Sleep", "Study", "Relaxing", "Ambient", "Focus", "Rain"]
@@ -60,8 +66,18 @@ def _markov_titles(titles, n, rng, max_words=6):
     return out
 
 
-def generate_titles(level, n, real_titles, rng):
-    """``n`` track titles whose realism rises with the subtlety level."""
+@lru_cache(maxsize=1)
+def _llm_pool():
+    lines = (line.strip() for line in LLM_TITLES.read_text(encoding="utf-8").splitlines())
+    return tuple(dict.fromkeys(line for line in lines if line and not line.startswith("#")))
+
+
+def generate_titles(level, n, real_titles, rng, part=None):
+    """``n`` track titles whose realism rises with the subtlety level.
+
+    ``llm`` draws from the LLM-written pool without replacement. ``part`` picks one of two
+    disjoint halves of that pool, so a train period and a test period never share a title.
+    """
     if level == "crude":
         return [f"{rng.choice(_TEMPLATE_WORDS)} {rng.choice(_TEMPLATE_WORDS)} "
                 f"{rng.choice(_TEMPLATE_NOUNS)} {rng.integers(1, 100)}" for _ in range(n)]
@@ -70,6 +86,11 @@ def generate_titles(level, n, real_titles, rng):
         return [" ".join(rng.choice(vocab, size=rng.integers(2, 5))) for _ in range(n)]
     if level == "subtle":
         return _markov_titles(set(real_titles), n, rng)
+    if level == "llm":
+        pool = _llm_pool() if part is None else _llm_pool()[part % 2::2]
+        if n > len(pool):
+            raise ValueError(f"asked for {n} LLM titles; the pool has {len(pool)}")
+        return [pool[k] for k in rng.choice(len(pool), n, replace=False)]
     raise ValueError(f"unknown level {level!r}; expected one of {LEVELS}")
 
 
@@ -130,12 +151,14 @@ def _mimic_bots(real, cid, artist, titles, target, window, rng):
     return rows
 
 
-def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_campaign=8, seed=0):
+def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_campaign=8, seed=0,
+           title_part=None):
     """Return ``real`` plus injected campaigns at one subtlety level, labeled and time-sorted.
 
     ``streams_per_campaign`` is the target number of plays of the campaign's own tracks; the
     cover plays of real tracks come on top of it. For ``crude`` and ``medium``, plays that would
     fall outside the slice's window are dropped, so a campaign can land a little under target.
+    ``title_part`` is passed to ``generate_titles`` (only the ``llm`` titles use it).
     """
     if level not in LEVELS:
         raise ValueError(f"unknown level {level!r}; expected one of {LEVELS}")
@@ -152,9 +175,9 @@ def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_ca
     rows = []
     for c in range(n_campaigns):
         cid = f"{level}_{c:02d}"
-        behavior, style = MIXED[c % 2] if level == "mixed" else (level, level)
-        artist = generate_titles(style, 1, real_titles, rng)[0]
-        titles = generate_titles(style, tracks_per_campaign, real_titles, rng)
+        behavior, style = {"mixed": MIXED[c % 2], "llm": ("subtle", "llm")}.get(level, (level, level))
+        artist = generate_titles(style, 1, real_titles, rng, title_part)[0]
+        titles = generate_titles(style, tracks_per_campaign, real_titles, rng, title_part)
         if behavior == "subtle":
             rows += _mimic_bots(real, cid, artist, titles, streams_per_campaign, window, rng)
             continue

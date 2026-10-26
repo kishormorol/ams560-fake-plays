@@ -90,3 +90,16 @@ def test_mixed_crosses_behavior_and_titles(real):
     real_gap = real.sort_values(["user_id", "ts"]).groupby("user_id")["ts"].diff().dt.total_seconds().median()
     assert (gap.iloc[0::2] / real_gap).between(0.5, 2).all()  # even: replayed real behavior
     assert (gap.iloc[1::2] >= 150).all() and (gap.iloc[1::2] <= 260).all()  # odd: medium pace
+
+
+def test_llm_titles_come_from_disjoint_pool_halves(real):
+    from fakeplays.inject import _llm_pool
+    rng = np.random.default_rng(0)
+    a = generate_titles("llm", 50, [], rng, part=0)
+    b = generate_titles("llm", 50, [], rng, part=1)
+    assert len(set(a)) == 50 and set(a) <= set(_llm_pool()) and not set(a) & set(b)
+    out = inject(real, "llm", n_campaigns=2, streams_per_campaign=200, seed=0, title_part=0)
+    camp = out[out["campaign_track"]]
+    assert set(camp["track"]) | set(camp["artist"]) <= set(_llm_pool()[0::2])
+    with pytest.raises(ValueError):
+        generate_titles("llm", 10_000, [], rng)

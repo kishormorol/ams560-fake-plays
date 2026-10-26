@@ -15,7 +15,7 @@ the slice, so injecting once into Sep-Oct leaves October with no crude or medium
 single ``subtle`` injection reuses the same campaigns (and titles) in both months, which lets a
 title model memorize them. ``inject_monthly`` therefore injects each month on its own with its
 own seed: the test month holds new campaigns with titles never seen in training, as a platform
-would face.
+would face. For the ``llm`` level, each month draws from its own half of the LLM title pool.
 
 **Scorers.**
 
@@ -59,6 +59,11 @@ BEHAVIOR_FEATURES = ["log_plays", "active_days", "log_plays_per_day", "log_gap_m
 STYLE_FEATURES = ["log_length", "words", "digit_share", "title_case_share", "punct_share",
                   "non_ascii_share"]
 SCORERS = ["behavioral", "textual", "combined"]
+# Textual scorer variants: name -> (title model, name of its stacked combination). The first is
+# the main textual scorer; the others are ablations.
+TEXT_VARIANTS = {"textual": ("ngram", "combined"),
+                 "textual_char_only": ("char", "combined_no_stylometric"),
+                 "textual_bert": ("bert", "combined_bert")}
 
 
 def inject_monthly(real, level, n_campaigns=10, streams_per_campaign=2500, seed=0):
@@ -71,7 +76,8 @@ def inject_monthly(real, level, n_campaigns=10, streams_per_campaign=2500, seed=
     month = real["ts"].dt.strftime("%Y-%m")
     parts = []
     for k, m in enumerate(sorted(month.unique())):
-        part = inject(real[month == m], level, n_campaigns, streams_per_campaign, seed=seed + k)
+        part = inject(real[month == m], level, n_campaigns, streams_per_campaign, seed=seed + k,
+                      title_part=k)
         fake, camp = part["is_injected"].to_numpy(bool), part["campaign_track"].to_numpy(bool)
         part.loc[fake, "user_id"] = part.loc[fake, "user_id"].str.replace("bot_", f"bot_{m}_", n=1)
         part.loc[fake, "campaign_id"] = f"{m}_" + part.loc[fake, "campaign_id"]
@@ -185,7 +191,7 @@ def _title_model(pos, neg, stylometric, seed):
     return score
 
 
-def _textual(train_plays, score_plays, stylometric, seed):
+def _textual(train_plays, score_plays, model, seed, return_model=False):
     """Account-month textual scores for ``score_plays``, from a title model fit on ``train_plays``.
 
     A play scores the mean of its track title's and artist name's scores. The account score is
@@ -198,7 +204,17 @@ def _textual(train_plays, score_plays, stylometric, seed):
     camp = train_plays["campaign_track"].astype(bool)
     pos = pd.concat([train_plays.loc[camp, "track"], train_plays.loc[camp, "artist"]])
     neg = pd.concat([train_plays.loc[~camp, "track"], train_plays.loc[~camp, "artist"]])
-    score = _title_model(pos.dropna(), neg.dropna(), stylometric, seed)
+    if model == "bert":
+        from .bert import fit_title_model  # torch is only needed for this variant
+        score = fit_title_model(pos.dropna(), neg.dropna(), seed)
+    else:
+        score = _title_model(pos.dropna(), neg.dropna(), model == "ngram", seed)
+    scores = account_text_scores(score, score_plays)
+    return (scores, score) if return_model else scores
+
+
+def account_text_scores(score, score_plays):
+    """Account-month textual scores of ``score_plays`` under a fitted title model (see ``_textual``)."""
     strings = pd.unique(pd.concat([score_plays["track"], score_plays["artist"]]).fillna(""))
     lookup = pd.Series(score(strings), index=strings)
     p = (lookup.reindex(score_plays["track"].fillna("")).to_numpy()
@@ -238,8 +254,12 @@ def _logit(p):
     return np.log(p / (1 - p))
 
 
-def _score(labeled, seed=0, split_at=SPLIT_AT):
-    """Test account-months with all scores, including the ablations and the campaign id."""
+def _score(labeled, seed=0, split_at=SPLIT_AT, keep_models=False, bert=False):
+    """Test account-months with all scores, including the ablations and the campaign id.
+
+    With ``keep_models``, also return the fitted behavioral model, title model and stacker of
+    the full detector, for serving them (D4). ``bert`` adds the DistilBERT textual variant.
+    """
     acc = split(labeled, seed, split_at)
     X = behavior_features(labeled)
     key = ["user_id", "month"]
@@ -264,25 +284,30 @@ def _score(labeled, seed=0, split_at=SPLIT_AT):
     test["p_behavioral"] = hgb.fit(train[BEHAVIOR_FEATURES], y).predict_proba(
         test[BEHAVIOR_FEATURES])[:, 1]
 
-    def text_scores(stylometric):
+    def text_scores(model):
         oof = np.zeros(len(train))
         for fit_idx, held in folds:
             held_acc = train.loc[held, key]
-            s = _textual(plays_of(train.loc[fit_idx]), plays_of(held_acc), stylometric, seed)
+            s = _textual(plays_of(train.loc[fit_idx]), plays_of(held_acc), model, seed)
             oof[held] = s.reindex(pd.MultiIndex.from_frame(held_acc)).to_numpy()
-        full = _textual(train_plays, test_plays, stylometric, seed)
-        return oof, full.reindex(pd.MultiIndex.from_frame(test[key])).to_numpy()
+        full, title = _textual(train_plays, test_plays, model, seed, return_model=True)
+        return oof, full.reindex(pd.MultiIndex.from_frame(test[key])).to_numpy(), title
 
-    for name, stylometric in [("textual", True), ("textual_char_only", False)]:
-        oof, p_test = text_scores(stylometric)
+    models = {"behavioral": hgb}
+
+    for name, (model, combined) in TEXT_VARIANTS.items():
+        if model == "bert" and not bert:
+            continue
+        oof, p_test, title = text_scores(model)
         test["p_" + name] = p_test
         stack = LogisticRegression(class_weight="balanced")
         stack.fit(np.c_[_logit(beh_oof), _logit(oof)], y)
-        combined = "combined" if stylometric else "combined_no_stylometric"
         test["p_" + combined] = stack.predict_proba(
             np.c_[_logit(test["p_behavioral"]), _logit(p_test)])[:, 1]
+        if name == "textual":
+            models.update(title=title, stack=stack)
     test.attrs["train_accounts"], test.attrs["train_bots"] = len(train), int(y.sum())
-    return test
+    return (test, models) if keep_models else test
 
 
 def score_accounts(labeled, seed=0, split_at=SPLIT_AT):
@@ -312,13 +337,14 @@ def _table(test):
     rows = [{"scorer": name, "ablation": name not in SCORERS, "test_accounts": len(test),
              "test_bots": int(test["label"].sum()),
              **metrics(test["label"], test["p_" + name], test["fake_streams"])}
-            for name in SCORERS + ["textual_char_only", "combined_no_stylometric"]]
+            for name in SCORERS + [n for pair in list(TEXT_VARIANTS.items())[1:] for n in (pair[0], pair[1][1])]
+            if "p_" + name in test]
     return pd.DataFrame(rows)
 
 
-def evaluate(labeled, seed=0, split_at=SPLIT_AT):
+def evaluate(labeled, seed=0, split_at=SPLIT_AT, bert=False):
     """One row per scorer (ablations flagged): AP, ROC-AUC, recall and dollar recall at 1% FPR."""
-    return _table(_score(labeled, seed, split_at))
+    return _table(_score(labeled, seed, split_at, bert=bert))
 
 
 def overlap(test):
@@ -339,6 +365,7 @@ def main(argv=None):
     p.add_argument("--levels", nargs="+", default=["crude", "medium", "subtle"])
     p.add_argument("--seeds", type=int, default=1, help="injection + user-split seeds to run")
     p.add_argument("--split-at", default=SPLIT_AT)
+    p.add_argument("--bert", action="store_true", help="add the DistilBERT textual variant")
     args = p.parse_args(argv)
     real = pd.read_parquet(args.real)
     pd.set_option("display.width", 200)
@@ -347,7 +374,7 @@ def main(argv=None):
         for seed in range(args.seeds):
             t0 = time.time()
             labeled = inject_monthly(real, level, seed=seed)
-            test = _score(labeled, seed, args.split_at)
+            test = _score(labeled, seed, args.split_at, bert=args.bert)
             table = _table(test).assign(level=level, seed=seed)
             tables.append(table)
             print(f"\n== {level}, seed {seed}: {test.attrs['train_accounts']} train account-months "

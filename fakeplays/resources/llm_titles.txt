@@ -1,0 +1,305 @@
+# LLM-generated track titles and artist names for the `llm` injection level.
+# Written by Claude (Opus 5.5, Anthropic) on 2026-10-26, asked for realistic, varied song titles and
+# artist names in the style of 2005-2009 indie, electronic, rock, pop and hip-hop releases, the
+# way a fraud operation would ask an LLM to fill a fake catalog. Not edited after generation.
+# One string per line; lines starting with # are ignored.
+Paper Lanterns Over Harbor Street
+Velvet Static
+The Year We Lost The Signal
+Coldwater Avenue
+Satellites In Your Pocket
+Neon Orchard
+Somewhere North Of Sleep
+Glass Houses (Reprise)
+The Quiet Arithmetic
+Midnight Cartography
+Hollow Bones
+Ghosts Of The Overpass
+Fever In The Pines
+Lighthouse Keeper's Daughter
+Small Hours
+Atlas Shrugged Twice
+Rust Belt Lullaby
+Copper Skies
+Departures Board
+Tidal Memory
+Ember & Ash
+The Long Way Back To Brighton
+Cassette Summer
+Kerosene Heart
+Saltwater Gospel
+Polaroid Weather
+The Cartographer's Lament
+Under Sodium Lights
+Feathers In The Engine
+Winter Drives
+Hum Of The Refrigerator
+Parallel Lines (Original Mix)
+Northern Exposure (Club Edit)
+Silent Frequencies
+Breathing Underwater
+The Last Ferry Home
+Cathedral Of Wires
+Honeycomb Days
+Gravity Is A Rumor
+Static On The Radio
+Little Earthquakes In The Kitchen
+Bluebird Motel
+Dust Jacket
+Afterglow Avenue
+The Weight Of Snow
+Moth To The Porchlight
+Second Story Window
+Electric Pastures
+Shipwreck Season
+Brick By Brick (Acoustic)
+Distant Thunder Over Ohio
+Lantern Fish
+Cold Front
+Velour
+The Night Bus Diaries
+Sleepwalking Through August
+Faded Postcards
+Hearts Like Highways
+Orange Grove Revival
+Signal Fires
+Chalk Outlines
+River Of Headlights
+Weathervane
+Ten Thousand Paper Cranes
+Golden Hour Blues
+Vapor Trails
+The Space Between Stations
+Porcelain Skin
+Stray Dogs & Satellites
+Old Film Reels
+Fireflies In A Jar
+Drowning In Daylight
+Tangerine Static
+Lost In Translation (Interlude)
+The Ballad Of Tin Can Jack
+Chasing Lightning Bugs
+Polar Night
+Sunday Morning Wreckage
+Corduroy Sky
+Echoes In The Stairwell
+Highway 9 Revisited
+Wildflower Riot
+The Arsonist's Waltz
+Sea Glass
+Bloodlines & Borderlines
+Neon Bible Belt
+Overcast
+Cigarette Constellations
+Sparrow Song
+The Telephone Line Is Dead
+Blackout Poetry
+Quiet Riot In My Head
+Monochrome Parade
+Silver Linings Playbook
+Vertigo Rooftops
+Underground Rivers
+Hollow Moon
+Cloudbusting Again
+Burn The Maps
+Desert Bloom (Extended Mix)
+Summer Of The Long Goodbye
+Winterlight
+Prism Break
+Kite Strings
+The Undertow
+Avalanche Season
+Mirrorball Heart
+Telegraph Hill
+Electric Blue Lagoon
+Ashes On The Windowsill
+Strangers On A Night Train
+Lucid
+The Hour Before Dawn
+Gasoline Rainbows
+Twin Peaks & Valleys
+Seasick Sailor
+Bottle Rockets
+The Last Good Summer
+Whispering Pines
+Firework Funeral
+Broken Compass
+Analog Hearts
+Afterhours
+Thin Ice
+Tumbleweed Hymn
+Pale Blue Morning
+Steel Town Sweetheart
+Kaleidoscope Eyes
+Rooftop Confessions
+Weightless
+The Crooked Mile
+Smoke Signals
+Sugar Mountain Low
+Sleeping Giants
+Hurricane Lamp
+Phosphorescent
+Velvet Underpass
+Crimson Tide Pool
+Gold Dust Woman Again
+Wandering Star
+City Of Glass
+Cottonwood
+The Fall Line
+Driftwood Hearts
+Arcade Lights
+Shadowboxing
+Heatwave In December
+Iron Lung Lullaby
+Blue Hour
+Long Distance Static
+Matchstick Men
+Daydream Delivery
+White Noise Machine
+Floodlights
+Ghost Town Disco
+Crystal Ballroom
+Forgotten Frequencies
+Paper Tigers
+The Glass Menagerie Blues
+Lemon Trees In Winter
+Satellite Hearts
+Dead Leaves Dancing
+Feverdream
+Heavy Water
+The Night We Stole The Moon
+Golden State Of Mind
+Starling
+Weather The Storm
+Blue Collar Ballet
+Postcards From Nowhere
+Coastline
+Infrared
+All The Pretty Machines
+Snowblind
+Lazy River Requiem
+Tin Roof Rhapsody
+Velvet Revolver Heart
+Ocean Avenue Sleeps
+Seven Seas Of Static
+Moonlit Freeway
+Holiday In The Rain
+Dandelion Wine
+Breaking The Surface
+Neon Ghosts
+Sweet Disorder
+Firelight
+The Empty Cathedral
+Chasing Cars At Midnight
+Bitter Orange
+Murmuration
+The Wolves Are Singing
+Elevator Music For Insomniacs
+Hollowpoint Heart
+Polaroids Of Paris
+Fade Into You (Remix)
+Sundown Syndrome
+Cold Coffee Mornings
+Galaxy Of Small Things
+Steeple Chase
+Stone Fruit
+Last Call At The Lighthouse
+# --- artist names ---
+The Velvet Anchors
+Paper Kites Collective
+Northern Lanterns
+Sodium Lights
+The Hollow Pines
+Glass Animals Orchestra
+Midnight Cartographers
+Coldwater Saints
+Satellite Youth
+Neon Orchard
+The Quiet Engines
+Harbor & Hum
+Ember Lane
+The Copper Foxes
+Silver Mt. Hymn
+Saltwater Choir
+Polaroid Sons
+Kerosene Kids
+Brightside Ferry
+The Driftwood Society
+Static Bloom
+Atlas Heights
+Juniper Wolves
+The Lighthouse Thieves
+Hollow Moon Club
+Velour Youth
+Arcadia Lines
+The Wandering Stars
+Tidal Ghosts
+Moth & Lantern
+Ashgrove
+The Night Bus
+Cassette Girls
+Honeycomb Rebellion
+The Paper Cranes
+Blue Hour Society
+Orange Grove
+Sparrow & The Wire
+The Silent Frequencies
+Cathedral Kids
+Rust Belt Romance
+Fireflies In June
+Weathervane
+The Burning Maps
+Kaleidoscope Hearts
+Stray Satellites
+Golden Hour Club
+The Corduroy Skies
+Lucid Avenue
+Feathered Engines
+The Afterglow
+Prism Kids
+Snowblind Saints
+Tin Roof Choir
+Crystal Harbor
+Wild Orchard
+Thin Ice Society
+The Smoke Signals
+Pale Blue Dot
+Heavy Water Band
+The Crooked Miles
+Driftwood Hearts
+Starling Avenue
+Vapor Trail
+The Lazy Rivers
+Murmuration
+Bitter Oranges
+Electric Pastures
+The Glass Menagerie
+Gold Dust Kids
+Seasick Sailors
+Neon Bible Club
+The Hurricane Lamps
+Velvet Underpass
+Dandelion Days
+Stone Fruit
+The Floodlights
+Mirrorball
+Sundown Syndicate
+Iron Lung
+The Arcade Lights
+Shadowboxers
+Wolves Of The North
+Sugar Mountain
+The Kite Strings
+Cold Front
+Ghost Town Disco
+Phosphor
+Blackout Poets
+The Undertow
+White Noise Club
+Avalanche Season
+Twin Peaks Collective
+Cottonwood Choir
+The Fall Line
+Bottle Rocket Kids
+Sea Glass Society
+Infrared Youth
