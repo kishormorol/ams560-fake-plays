@@ -175,6 +175,24 @@ so test titles never appear in training. D2, mean of 3 seeds (base rate about 0.
 The text model finds a weak style signal in LLM titles (ROC-AUC 0.64; 0.60 without stylometry).
 That is too weak for recall at 1% FPR, but stacking it lifts the share of fake streams caught.
 
+## DistilBERT title model (2026-10-26)
+
+`--bert` adds a fine-tuned DistilBERT title model (`fakeplays/bert.py`; 2 epochs, at most 4,000
+real negatives, MPS) next to the character n-gram one, stacked with the same behavioral model.
+D2, mean of 3 seeds:
+
+| Level | Text AP: n-gram → BERT | Combined AP: n-gram → BERT | Combined recall at 1% FPR | Combined stream recall |
+|---|---|---|---|---|
+| medium | 0.832 → 0.963 | 0.998 → 1.000 | 0.996 → 1.000 | 0.997 → 1.000 |
+| subtle | 0.219 → 0.381 | 0.535 → 0.577 | 0.114 → 0.106 | 0.244 → 0.218 |
+| mixed | 0.578 → 0.648 | 0.974 → 0.977 | 0.916 → 0.952 | 0.965 → 0.991 |
+| llm | 0.269 → 0.574 | 0.502 → 0.682 | 0.109 → 0.269 | 0.309 → 0.521 |
+
+The transformer helps most where the n-gram model is weakest. On LLM-written titles it doubles text
+AP and lifts recall at 1% FPR from 0.11 to 0.27. Subtle (Markov titles built from real ones) stays
+hard for both. MPS kernels are not bit-for-bit deterministic, so BERT numbers can shift slightly
+between runs. Full log: `out/detector_bert.txt`.
+
 ## Not in D1 yet
 
 - Bots hijacking real accounts. Subtle bots copy a real user's behavior but are new accounts.
