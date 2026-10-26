@@ -12,6 +12,9 @@ checks whether the injections are too easy to spot.
 | `fakeplays/dilution.py` | Dollars each campaign diverts under pro-rata payout, checked against direct payouts |
 | `fakeplays/discriminator.py` | Benchmark-validity test: can a classifier tell injected plays from real ones? |
 | `fakeplays/run.py` | Runs all of the above and writes `out/` |
+| `fakeplays/detector.py` | D2: behavioral, textual and combined account-month scorers; Sep train, Oct test (`python -m fakeplays.detector --seeds 3`) |
+| `fakeplays/review.py` | D3: reviewer-budget policies (`top_combined` baseline vs `joint_uncertainty`) over D2's scores |
+| `fakeplays/serving.py` | D4 (reduced): open-loop load test of a threaded scorer pool with latency backpressure (`python -m fakeplays.serving`) |
 
 ## Data
 
@@ -64,6 +67,49 @@ strongest remaining signal (0.44 alone): a campaign's tracks are played only by 
 **Caveat.** A subtle bot carries a real user's full volume, so its cover plays are about 6× its
 campaign plays and injected plays are 25% of the subtle slice. Dilution is still computed against
 real plays only, but a detector trained here sees far more bots than a platform would.
+
+## D2–D4 baselines (2026-10-26)
+
+First versions of D2–D4, built as baselines for the owners of T2–T5 to take over. 52 tests pass.
+
+**D2 detector** (account-months; train September, test October on a disjoint half of users; campaigns
+injected per month with `inject_monthly`, so test campaigns and titles are unseen). Mean of 3 seeds:
+
+| Level | Behavioral AP | Textual AP | Combined AP | Combined recall at 1% FPR | Base rate |
+|---|---|---|---|---|---|
+| crude | 1.000 | 1.000 | 1.000 | 1.000 | 0.07 |
+| medium | 0.996 | 0.832 | 0.998 | 0.996 | 0.23 |
+| subtle | 0.536 | 0.219 | 0.535 | 0.114 | 0.21 |
+
+The textual scorer is at chance on `subtle` (ROC-AUC 0.50), so stacking adds no recall. Behavioral
+and textual catch different bots (never the same one on subtle), but textual catches 2 of 256. **The
+project's central claim, that the two signals complement each other, is not supported by this
+benchmark yet.** Testing it needs campaigns that are behaviorally subtle but textually crude, and the reverse.
+
+**D3 review policy** on D2's October scores (seed 0). Recall of bots / of fake streams at each budget:
+
+| Level | Policy | 5 | 10 | 20 | 40 |
+|---|---|---|---|---|---|
+| medium | top_combined | 0.05 / 0.05 | 0.11 / 0.11 | 0.21 / 0.21 | 0.42 / 0.42 |
+| medium | joint_uncertainty | 0.05 / 0.05 | 0.10 / 0.10 | 0.20 / 0.20 | 0.41 / 0.41 |
+| subtle | top_combined | 0.06 / 0.19 | 0.10 / 0.32 | 0.16 / 0.38 | 0.26 / 0.49 |
+| subtle | joint_uncertainty | 0.03 / 0.14 | 0.08 / 0.22 | 0.16 / 0.31 | 0.25 / 0.35 |
+
+The joint policy does not beat the baseline at equal load. It promotes accounts where the two signals
+disagree, and with a textual signal at chance that disagreement is noise. Auto-flag never fired.
+
+**D4 serving** (Apple M1, 8 cores, 4 worker threads, stand-in scorers of 0.5 ms and 5 ms of CPU work;
+measured capacity 574 requests/s; latency from intended send time, so the load generator's lag counts):
+
+| Load | Policy | p99 (ms) | Full-scorer share |
+|---|---|---|---|
+| 0.5× | static / backpressure | 14 / 16 | 1.00 / 1.00 |
+| 0.9× | static / backpressure | 49 / 28 | 1.00 / 1.00 |
+| 1.5× | static / backpressure | 1,507 / 56 | 1.00 / 0.60 |
+
+Backpressure bounds p99 near its 50 ms trigger by serving 40% of requests with the behavioral-only
+scorer. Given D2, that costs almost no recall today (behavioral-only AP 0.536 vs combined 0.535 on
+subtle); it will cost more once the textual signal carries information.
 
 ## Not in D1 yet
 
