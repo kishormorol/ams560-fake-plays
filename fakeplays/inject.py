@@ -7,9 +7,10 @@ Three subtlety levels vary the behavioral and the textual signal together:
   templated titles ("Lofi Chill Beats 37").
 - ``medium`` — more bots, staggered sessions at song-length pace, 30% cover plays of popular
   real tracks, titles made of real title words in random order.
-- ``subtle`` — many bots whose gaps, session lengths and session start times are resampled
-  from real users, 70% cover plays drawn by real popularity, titles from a word-level Markov
-  chain trained on real titles.
+- ``subtle`` — each bot replays a real user's own listening from the slice, shifted by whole
+  weeks, with a share of its plays switched to campaign tracks. That share is drawn from how much
+  real users favor their top artist, so volume, timing, diversity and concentration all look like a
+  real account. Titles come from a word-level Markov chain trained on real titles.
 
 Every injected row carries ``is_injected=True``, its ``campaign_id`` and ``level``; real rows
 carry ``is_injected=False``. Bot and campaign ids never collide with real ids.
@@ -20,35 +21,23 @@ import pandas as pd
 
 LEVELS = ("crude", "medium", "subtle")
 
-# Behavior per level: bots per campaign, share of plays that are campaign tracks, and how the
-# timing is drawn. Shares and bot counts are design choices for the subtlety sweep, not
-# measurements.
+# Behavior per level: bots per campaign and the share of their plays that are campaign tracks.
+# These are design choices for the subtlety sweep, not measurements. ``subtle`` takes both from
+# the real users instead (see ``_mimic_bots``).
 PROFILES = {
     "crude": {"bots": 5, "campaign_share": 1.0},
     "medium": {"bots": 20, "campaign_share": 0.7},
-    "subtle": {"bots": 50, "campaign_share": 0.3},
+    "subtle": None,
 }
-SESSION_GAP = pd.Timedelta(minutes=30)  # a pause longer than this starts a new session
+MIN_TEMPLATE_PLAYS = 20  # real users with fewer plays in the slice are not copied
 
 _TEMPLATE_WORDS = ["Lofi", "Chill", "Sleep", "Study", "Relaxing", "Ambient", "Focus", "Rain"]
 _TEMPLATE_NOUNS = ["Beats", "Vibes", "Sounds", "Music", "Waves", "Mix"]
 
 
-def real_sessions(real):
-    """Per-user within-session gaps (s), session lengths (plays) and session start times."""
-    df = real.sort_values(["user_id", "ts"])
-    gap = df.groupby("user_id")["ts"].diff()
-    new_session = gap.isna() | (gap > SESSION_GAP)
-    session_id = new_session.cumsum()
-    gaps = gap[~new_session].dt.total_seconds().to_numpy()
-    lengths = session_id.value_counts().to_numpy()
-    starts = df.loc[new_session, "ts"].to_numpy()
-    return gaps[gaps > 0], lengths, starts
-
-
 def _markov_titles(titles, n, rng, max_words=6):
     chain = {}
-    for title in titles:
+    for title in sorted(titles):  # a set's order changes per process; sorting keeps runs reproducible
         words = ["<s>"] + title.split() + ["</s>"]
         for a, b in zip(words, words[1:]):
             chain.setdefault(a, []).append(b)
@@ -79,7 +68,7 @@ def generate_titles(level, n, real_titles, rng):
     raise ValueError(f"unknown level {level!r}; expected one of {LEVELS}")
 
 
-def _bot_timestamps(level, n_plays, window, campaign_start, sessions, rng):
+def _bot_timestamps(level, n_plays, window, campaign_start, rng):
     start, end = window
     if level == "crude":
         gaps = rng.uniform(30, 35, n_plays)
@@ -90,28 +79,58 @@ def _bot_timestamps(level, n_plays, window, campaign_start, sessions, rng):
         breaks = np.arange(n_plays) % session_len == 0
         gaps[breaks] = rng.uniform(4, 12, breaks.sum()) * 3600
         t0 = campaign_start + pd.Timedelta(hours=rng.uniform(0, 2))
-    else:
-        real_gaps, real_lengths, real_starts = sessions
-        gaps = rng.choice(real_gaps, n_plays)
-        ts, i = [], 0
-        while i < n_plays:
-            length = int(rng.choice(real_lengths))
-            s0 = pd.Timestamp(rng.choice(real_starts))
-            offsets = np.concatenate([[0], np.cumsum(gaps[i:i + length - 1])])
-            ts.extend(s0 + pd.to_timedelta(offsets, unit="s"))
-            i += length
-        ts = pd.DatetimeIndex(ts[:n_plays])
-        return ts[(ts >= start) & (ts < end)]
     ts = t0 + pd.to_timedelta(np.cumsum(gaps), unit="s")
     return ts[(ts >= start) & (ts < end)]
+
+
+def _bot_frame(user_id, cid, ts, is_campaign, artist, titles, cover, rng):
+    """One bot's plays: campaign tracks where ``is_campaign``, the ``cover`` plays elsewhere."""
+    pick = rng.integers(len(titles), size=len(ts))
+    return pd.DataFrame({
+        "user_id": user_id,
+        "ts": ts,
+        "artist_id": np.where(is_campaign, f"fake_artist_{cid}", cover["artist_id"].to_numpy()),
+        "artist": np.where(is_campaign, artist, cover["artist"].to_numpy()),
+        "track_id": np.where(is_campaign, [f"fake_track_{cid}_{k}" for k in pick], cover["track_id"].to_numpy()),
+        "track": np.where(is_campaign, [titles[k] for k in pick], cover["track"].to_numpy()),
+        "campaign_id": cid,
+        "campaign_track": is_campaign,
+    })
+
+
+def _mimic_bots(real, cid, artist, titles, target, window, rng):
+    """Bots copied from real users until the campaign has ``target`` plays of its own tracks."""
+    plays = real.groupby("user_id").size()
+    templates = plays[plays >= MIN_TEMPLATE_PLAYS].index.to_numpy()
+    if len(templates) == 0:
+        raise ValueError(f"no real user has {MIN_TEMPLATE_PLAYS}+ plays to copy")
+    top_share = (real.groupby(["user_id", "artist"]).size().groupby(level=0).max() / plays).to_numpy()
+    by_user = {u: g for u, g in real.groupby("user_id")}
+    start, span = window[0], window[1] - window[0]
+    weeks = max(int(span / pd.Timedelta(weeks=1)), 1)
+
+    rows, made, b = [], 0, 0
+    while made < target:
+        g = by_user[templates[rng.integers(len(templates))]]
+        shift = pd.Timedelta(weeks=int(rng.integers(0, weeks)))
+        ts = pd.DatetimeIndex(start + (g["ts"] - start + shift) % span)  # wrap past the window end
+        is_campaign = rng.random(len(g)) < rng.choice(top_share)
+        excess = made + is_campaign.sum() - target
+        if excess > 0:  # stop the last bot once the campaign has its plays
+            cut = np.flatnonzero(is_campaign)[-excess]
+            ts, is_campaign, g = ts[:cut], is_campaign[:cut], g.iloc[:cut]
+        rows.append(_bot_frame(f"bot_{cid}_{b:03d}", cid, ts, is_campaign, artist, titles, g, rng))
+        made += int(is_campaign.sum())
+        b += 1
+    return rows
 
 
 def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_campaign=8, seed=0):
     """Return ``real`` plus injected campaigns at one subtlety level, labeled and time-sorted.
 
     ``streams_per_campaign`` is the target number of plays of the campaign's own tracks; the
-    cover plays of real tracks come on top of it. Plays that would fall outside the slice's
-    window are dropped, so a campaign can land a little under its target.
+    cover plays of real tracks come on top of it. For ``crude`` and ``medium``, plays that would
+    fall outside the slice's window are dropped, so a campaign can land a little under target.
     """
     if level not in PROFILES:
         raise ValueError(f"unknown level {level!r}; expected one of {LEVELS}")
@@ -120,7 +139,6 @@ def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_ca
     rng = np.random.default_rng(seed)
     profile = PROFILES[level]
     window = (real["ts"].min(), real["ts"].max() + pd.Timedelta(seconds=1))
-    sessions = real_sessions(real)
     real_titles = real["track"].drop_duplicates().tolist()
     popularity = real.groupby(["artist_id", "artist", "track_id", "track"], dropna=False).size()
     cover_pool = popularity.reset_index()[["artist_id", "artist", "track_id", "track"]]
@@ -132,24 +150,17 @@ def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_ca
         cid = f"{level}_{c:02d}"
         artist = generate_titles(level, 1, real_titles, rng)[0]
         titles = generate_titles(level, tracks_per_campaign, real_titles, rng)
+        if level == "subtle":
+            rows += _mimic_bots(real, cid, artist, titles, streams_per_campaign, window, rng)
+            continue
         # A crude campaign fires all bots at one moment, so it starts late enough to fit.
         campaign_start = window[0] + pd.Timedelta(seconds=rng.uniform(0, span * 0.5))
         per_bot = int(np.ceil(streams_per_campaign / profile["bots"] / profile["campaign_share"]))
         for b in range(profile["bots"]):
-            ts = _bot_timestamps(level, per_bot, window, campaign_start, sessions, rng)
+            ts = _bot_timestamps(level, per_bot, window, campaign_start, rng)
             is_campaign = rng.random(len(ts)) < profile["campaign_share"]
-            pick = rng.integers(len(titles), size=len(ts))
             cover = cover_pool.iloc[rng.choice(len(cover_pool), size=len(ts), p=cover_p)]
-            rows.append(pd.DataFrame({
-                "user_id": f"bot_{cid}_{b:02d}",
-                "ts": ts,
-                "artist_id": np.where(is_campaign, f"fake_artist_{cid}", cover["artist_id"].to_numpy()),
-                "artist": np.where(is_campaign, artist, cover["artist"].to_numpy()),
-                "track_id": np.where(is_campaign, [f"fake_track_{cid}_{k}" for k in pick], cover["track_id"].to_numpy()),
-                "track": np.where(is_campaign, [titles[k] for k in pick], cover["track"].to_numpy()),
-                "campaign_id": cid,
-                "campaign_track": is_campaign,
-            }))
+            rows.append(_bot_frame(f"bot_{cid}_{b:03d}", cid, ts, is_campaign, artist, titles, cover, rng))
 
     fake = pd.concat(rows, ignore_index=True)
     fake["is_injected"], fake["level"] = True, level

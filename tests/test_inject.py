@@ -36,7 +36,27 @@ def test_subtlety_gradient(real):
 
     assert gaps("crude") < 40 < gaps("medium")
     assert cover_share("crude") == 0
-    assert 0.2 < cover_share("medium") < 0.4 and 0.6 < cover_share("subtle") < 0.8
+    assert 0.2 < cover_share("medium") < 0.4 < cover_share("subtle")
+
+
+def test_subtle_bots_look_like_real_users(real):
+    out = inject(real, "subtle", n_campaigns=2, streams_per_campaign=200, seed=0)
+    bots = out[out["is_injected"]]
+    real_plays = real.groupby("user_id").size()
+    bot_plays = bots.groupby("user_id").size()
+    assert bot_plays.max() <= real_plays.max()  # no bot plays more than the busiest real user
+    real_top = (real.groupby(["user_id", "artist"]).size().groupby(level=0).max() / real_plays)
+    bot_share = bots.groupby("user_id")["campaign_track"].mean()
+    full_bots = bot_share[bot_plays >= 20]  # the last bot of a campaign is cut short
+    assert full_bots.between(0, real_top.max() + 0.15).all()
+    per_campaign = bots[bots["campaign_track"]].groupby("campaign_id").size()
+    assert (per_campaign == 200).all()  # mimic bots hit the target exactly
+    # A shifted copy keeps the template's spread over the window, not a compressed burst.
+    span = lambda t: (t.max() - t.min()).total_seconds() / 86400
+    assert bots.groupby("user_id")["ts"].agg(span).median() > 0.5 * real.groupby("user_id")["ts"].agg(span).median()
+    bot_gaps = bots.sort_values(["user_id", "ts"]).groupby("user_id")["ts"].diff().dt.total_seconds()
+    real_gaps = real.sort_values(["user_id", "ts"]).groupby("user_id")["ts"].diff().dt.total_seconds()
+    assert 0.5 < bot_gaps.median() / real_gaps.median() < 2
 
 
 def test_deterministic_and_rejects_bad_input(real):

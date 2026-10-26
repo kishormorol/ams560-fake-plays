@@ -39,40 +39,37 @@ Every play has `user_id, ts (UTC), artist_id, artist, track_id, track`. Injected
 `level`. Bot users are named `bot_<campaign>_<n>`; fake artists `fake_artist_<campaign>`.
 **Do not use those id prefixes as features**: they are labels in disguise.
 
-## First run (2026-10-25): Sep–Oct 2008 slice
+## Results: Sep–Oct 2008 slice
 
 `--start 2008-09-01 --end 2008-11-01`: 1,056,586 plays from 659 users; 10 campaigns per level
-of 5,000 campaign-track plays each; pool = $0.004 × real plays = $4,226. Runtime 79 s.
+of 5,000 campaign-track plays each; pool = $0.004 × real plays = $4,226. The discriminator is
+scored on 3 user splits (mean, range); "base rate" is the share of injected plays, which is what
+average precision (AP) scores by guessing.
 
-| Level | Bots per campaign | Cover plays per campaign | Dilution per campaign | Discriminator AP | Recall at 1% FPR |
-|---|---|---|---|---|---|
-| crude | 5 | 0 | $19.9 | 1.000 | 1.000 |
-| medium | 20 | 2,139 | $19.9 | 1.000 | 1.000 |
-| subtle | 50 | 11,636 | $19.8 | 0.998 | 0.998 |
+| Level | Bots per campaign | Cover plays per campaign | Dilution per campaign | Base rate | Discriminator AP | ROC-AUC | Recall at 1% FPR |
+|---|---|---|---|---|---|---|---|
+| crude | 5 | 0 | $19.9 | 0.045 | 1.000 | 1.000 | 1.000 |
+| medium | 20 | 2,137 | $20.0 | 0.063 | 0.995 (0.984–1.000) | 1.000 | 1.000 |
+| subtle | 23.5 | 30,758 | $19.3 | 0.253 | 0.299 (0.282–0.317) | 0.553 | 0.035 |
 
 `dilution_usd` equals the fake artist's direct pro-rata payout to within 4e-15 on every campaign.
 
-**The benchmark is still too easy, even at `subtle`.** A feature ablation on `subtle` (AP 0.999 with
-all features; injected share 0.14) shows where the fingerprint is:
+**How `subtle` got there.** The first version resampled real gaps and session lengths but gave
+each bot a fixed 30% campaign share and its own volume. It scored AP 0.998: timing alone was at
+chance, but artist concentration alone reached AP 0.959 and plays per day 0.826. Bots now replay
+a real user's own listening, shifted by whole weeks, with a campaign share drawn from real users'
+top-artist share. Every single feature then scores near the base rate. Track play count is the
+strongest remaining signal (0.44 alone): a campaign's tracks are played only by its bots.
 
-| Feature used alone | AP |
-|---|---|
-| user_artist_share | 0.959 |
-| log_user_daily_rate | 0.826 |
-| log_track_count | 0.450 |
-| log_gap_prev / log_gap_next | 0.155 |
-| hour / weekday | 0.130 / 0.123 |
-
-Timing is already realistic: the timing features alone score barely above the 0.14 base rate.
-What gives bots away is account-level behavior. Each subtle bot gives 30% of its plays to one
-artist and plays more per day than real users. Next step: cap per-bot volume at real users'
-daily rates and spread each campaign across more bots, then re-run this check.
+**Caveat.** A subtle bot carries a real user's full volume, so its cover plays are about 6× its
+campaign plays and injected plays are 25% of the subtle slice. Dilution is still computed against
+real plays only, but a detector trained here sees far more bots than a platform would.
 
 ## Not in D1 yet
 
 - LLM-generated titles (the strongest textual adversary, evaluation plan §3.7). The three title
   generators are template, word shuffle and word-level Markov chain.
-- Bots hijacking real accounts. All bots are new accounts.
+- Bots hijacking real accounts. Subtle bots copy a real user's behavior but are new accounts.
 - The full-scale run on all 19M plays.
 - A chronological train/test split for D2. The discriminator splits by user, which is the right
   check for fingerprinting, not for detector evaluation.

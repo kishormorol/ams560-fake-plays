@@ -21,4 +21,7 @@ def real():
                 a_id, art, t_id, tr = tracks[min(int(rng.exponential(25)), len(tracks) - 1)]
                 rows.append((f"user_{u:06d}", ts, a_id, art, t_id, tr))
     df = pd.DataFrame(rows, columns=["user_id", "ts", "artist_id", "artist", "track_id", "track"])
+    # Round-trip through the loader's parsing so the fixture has the same datetime resolution
+    # as real slices (a resolution mismatch once hid a unit bug in the injector).
+    df["ts"] = pd.to_datetime(df["ts"].dt.strftime("%Y-%m-%dT%H:%M:%SZ"), utc=True, format="%Y-%m-%dT%H:%M:%SZ")
     return df.sort_values(["ts", "user_id"]).reset_index(drop=True)

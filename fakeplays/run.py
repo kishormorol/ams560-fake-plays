@@ -41,9 +41,14 @@ def main(argv=None):
         labeled = inject(real, level, args.campaigns, args.streams, seed=args.seed)
         labeled[labeled["is_injected"]].to_parquet(out / f"injected_{level}.parquet")
         dilutions.append(dilution_report(labeled))
-        checks.append({"level": level, **discriminate(labeled, seed=args.seed)})
-        print(f"{level}: injected {int(labeled['is_injected'].sum()):,} plays; "
-              f"discriminator AP {checks[-1]['average_precision']:.3f}")
+        # One user split is noisy when a level has only a few dozen bots, so report three.
+        splits = [discriminate(labeled, seed=args.seed + k) for k in range(3)]
+        checks += [{"level": level, "split": k, "base_rate": labeled["is_injected"].mean(), **r}
+                   for k, r in enumerate(splits)]
+        aps = [r["average_precision"] for r in splits]
+        print(f"{level}: injected {int(labeled['is_injected'].sum()):,} plays; discriminator AP "
+              f"{sum(aps) / 3:.3f} (range {min(aps):.3f}-{max(aps):.3f}, "
+              f"base rate {labeled['is_injected'].mean():.3f})")
 
     pd.concat(dilutions).to_csv(out / "dilution.csv", index=False)
     pd.DataFrame(checks).to_csv(out / "discriminator.csv", index=False)
