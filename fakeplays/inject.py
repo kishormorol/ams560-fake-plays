@@ -11,6 +11,9 @@ Three subtlety levels vary the behavioral and the textual signal together:
   weeks, with a share of its plays switched to campaign tracks. That share is drawn from how much
   real users favor their top artist, so volume, timing, diversity and concentration all look like a
   real account. Titles come from a word-level Markov chain trained on real titles.
+- ``mixed``  — the complementarity test: campaigns alternate between ``subtle`` behavior with
+  ``crude`` titles and ``medium`` behavior with ``subtle`` titles (see ``MIXED``), so each
+  signal alone can catch only half of them.
 
 Every injected row carries ``is_injected=True``, its ``campaign_id`` and ``level``; real rows
 carry ``is_injected=False``. Bot and campaign ids never collide with real ids.
@@ -19,7 +22,7 @@ carry ``is_injected=False``. Bot and campaign ids never collide with real ids.
 import numpy as np
 import pandas as pd
 
-LEVELS = ("crude", "medium", "subtle")
+LEVELS = ("crude", "medium", "subtle", "mixed")
 
 # Behavior per level: bots per campaign and the share of their plays that are campaign tracks.
 # These are design choices for the subtlety sweep, not measurements. ``subtle`` takes both from
@@ -29,6 +32,8 @@ PROFILES = {
     "medium": {"bots": 20, "campaign_share": 0.7},
     "subtle": None,
 }
+# ``mixed`` campaigns as (behavior level, title level): even-numbered campaigns take the first.
+MIXED = (("subtle", "crude"), ("medium", "subtle"))
 MIN_TEMPLATE_PLAYS = 20  # real users with fewer plays in the slice are not copied
 
 _TEMPLATE_WORDS = ["Lofi", "Chill", "Sleep", "Study", "Relaxing", "Ambient", "Focus", "Rain"]
@@ -132,12 +137,11 @@ def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_ca
     cover plays of real tracks come on top of it. For ``crude`` and ``medium``, plays that would
     fall outside the slice's window are dropped, so a campaign can land a little under target.
     """
-    if level not in PROFILES:
+    if level not in LEVELS:
         raise ValueError(f"unknown level {level!r}; expected one of {LEVELS}")
     if real.empty:
         raise ValueError("cannot inject into an empty slice")
     rng = np.random.default_rng(seed)
-    profile = PROFILES[level]
     window = (real["ts"].min(), real["ts"].max() + pd.Timedelta(seconds=1))
     real_titles = real["track"].drop_duplicates().tolist()
     popularity = real.groupby(["artist_id", "artist", "track_id", "track"], dropna=False).size()
@@ -148,16 +152,18 @@ def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_ca
     rows = []
     for c in range(n_campaigns):
         cid = f"{level}_{c:02d}"
-        artist = generate_titles(level, 1, real_titles, rng)[0]
-        titles = generate_titles(level, tracks_per_campaign, real_titles, rng)
-        if level == "subtle":
+        behavior, style = MIXED[c % 2] if level == "mixed" else (level, level)
+        artist = generate_titles(style, 1, real_titles, rng)[0]
+        titles = generate_titles(style, tracks_per_campaign, real_titles, rng)
+        if behavior == "subtle":
             rows += _mimic_bots(real, cid, artist, titles, streams_per_campaign, window, rng)
             continue
         # A crude campaign fires all bots at one moment, so it starts late enough to fit.
         campaign_start = window[0] + pd.Timedelta(seconds=rng.uniform(0, span * 0.5))
+        profile = PROFILES[behavior]
         per_bot = int(np.ceil(streams_per_campaign / profile["bots"] / profile["campaign_share"]))
         for b in range(profile["bots"]):
-            ts = _bot_timestamps(level, per_bot, window, campaign_start, rng)
+            ts = _bot_timestamps(behavior, per_bot, window, campaign_start, rng)
             is_campaign = rng.random(len(ts)) < profile["campaign_share"]
             cover = cover_pool.iloc[rng.choice(len(cover_pool), size=len(ts), p=cover_p)]
             rows.append(_bot_frame(f"bot_{cid}_{b:03d}", cid, ts, is_campaign, artist, titles, cover, rng))

@@ -8,7 +8,7 @@ checks whether the injections are too easy to spot.
 | Module | What it does |
 |---|---|
 | `fakeplays/data.py` | Loads a time window of Last.fm-1K, dropping (and counting) malformed rows |
-| `fakeplays/inject.py` | Adds bot campaigns at `crude` / `medium` / `subtle`, plus generated track and artist titles |
+| `fakeplays/inject.py` | Adds bot campaigns at `crude` / `medium` / `subtle` / `mixed`, plus generated track and artist titles |
 | `fakeplays/dilution.py` | Dollars each campaign diverts under pro-rata payout, checked against direct payouts |
 | `fakeplays/discriminator.py` | Benchmark-validity test: can a classifier tell injected plays from real ones? |
 | `fakeplays/run.py` | Runs all of the above and writes `out/` |
@@ -54,6 +54,7 @@ average precision (AP) scores by guessing.
 | crude | 5 | 0 | $19.9 | 0.045 | 1.000 | 1.000 | 1.000 |
 | medium | 20 | 2,137 | $20.0 | 0.063 | 0.995 (0.984–1.000) | 1.000 | 1.000 |
 | subtle | 23.5 | 30,758 | $19.3 | 0.253 | 0.299 (0.282–0.317) | 0.553 | 0.035 |
+| mixed | 21.9 | 16,622 | $19.6 | 0.170 | 0.420 (0.404–0.435) | 0.630 | 0.248 |
 
 `dilution_usd` equals the fake artist's direct pro-rata payout to within 4e-15 on every campaign.
 
@@ -80,11 +81,19 @@ injected per month with `inject_monthly`, so test campaigns and titles are unsee
 | crude | 1.000 | 1.000 | 1.000 | 1.000 | 0.07 |
 | medium | 0.996 | 0.832 | 0.998 | 0.996 | 0.23 |
 | subtle | 0.536 | 0.219 | 0.535 | 0.114 | 0.21 |
+| mixed | 0.838 | 0.578 | 0.974 | 0.916 | 0.22 |
 
 The textual scorer is at chance on `subtle` (ROC-AUC 0.50), so stacking adds no recall. Behavioral
 and textual catch different bots (never the same one on subtle), but textual catches 2 of 256. **The
 project's central claim, that the two signals complement each other, is not supported by this
-benchmark yet.** Testing it needs campaigns that are behaviorally subtle but textually crude, and the reverse.
+benchmark yet.**
+
+**`mixed` level (2026-10-26): the complementarity test.** Campaigns alternate between `subtle` behavior
+with `crude` titles and `medium` behavior with `subtle` titles (`inject.MIXED`). Behavioral and textual
+recall at 1% FPR are 0.54 and 0.46; combined is 0.92, recovering 96.5% of fake streams vs 60% for
+behavioral alone. In the per-campaign overlap, each scorer catches its own kind of campaign and almost
+never the other. So the signals do complement each other when campaigns differ in what they leak. The
+`mixed` level is built that way, though, and whether real campaigns differ like this is untested.
 
 **D3 review policy** on D2's October scores (seed 0). Recall of bots / of fake streams at each budget:
 
@@ -97,6 +106,11 @@ benchmark yet.** Testing it needs campaigns that are behaviorally subtle but tex
 
 The joint policy does not beat the baseline at equal load. It promotes accounts where the two signals
 disagree, and with a textual signal at chance that disagreement is noise. Auto-flag never fired.
+
+On `mixed` (seed 0, 103 test bots), every reviewed account is a bot under both policies, so the budget
+binds. At 40 reviews: `top_combined` 0.39 / 0.45, `joint_uncertainty` 0.39 / 0.40, and
+`joint_uncertainty_auto` 0.50 / 0.54. The auto variant acted on 11 accounts both scorers rated at or
+above 0.9, all of them bots.
 
 **D4 serving** (Apple M1, 8 cores, 4 worker threads, stand-in scorers of 0.5 ms and 5 ms of CPU work;
 measured capacity 574 requests/s; latency from intended send time, so the load generator's lag counts):

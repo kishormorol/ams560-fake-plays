@@ -78,3 +78,15 @@ def test_titles_by_level(real):
     assert not set(subtle) & set(titles)
     vocab = {w for t in titles for w in t.split()}
     assert all(set(t.split()) <= vocab for t in subtle)
+
+
+def test_mixed_crosses_behavior_and_titles(real):
+    out = inject(real, "mixed", n_campaigns=4, streams_per_campaign=200, seed=0)
+    camp = out[out["campaign_track"]]
+    templated = camp.groupby("campaign_id")["track"].apply(lambda t: t.str.split().str[-1].str.isdigit().all())
+    assert templated.tolist() == [True, False, True, False]  # even campaigns: crude titles
+    fake = out[out["is_injected"]].sort_values(["user_id", "ts"])
+    gap = fake.groupby("user_id")["ts"].diff().dt.total_seconds().groupby(fake["campaign_id"]).median()
+    real_gap = real.sort_values(["user_id", "ts"]).groupby("user_id")["ts"].diff().dt.total_seconds().median()
+    assert (gap.iloc[0::2] / real_gap).between(0.5, 2).all()  # even: replayed real behavior
+    assert (gap.iloc[1::2] >= 150).all() and (gap.iloc[1::2] <= 260).all()  # odd: medium pace
