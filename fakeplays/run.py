@@ -13,32 +13,45 @@ import pandas as pd
 from .data import load_events
 from .dilution import dilution_report
 from .discriminator import discriminate
-from .inject import LEVELS, inject
+from .inject import LEVELS, REPLAY_FRACTION, SHARE_QUANTILE, inject
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--tsv", required=True)
-    p.add_argument("--start", required=True)
-    p.add_argument("--end", required=True)
+    p.add_argument("--tsv")
+    p.add_argument("--start")
+    p.add_argument("--end")
     p.add_argument("--out", default="out")
     p.add_argument("--campaigns", type=int, default=10)
     p.add_argument("--streams", type=int, default=5000, help="campaign-track plays per campaign")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--levels", nargs="+", default=list(LEVELS))
+    p.add_argument("--real", help="reuse a slice saved by an earlier run instead of reading --tsv")
+    p.add_argument("--share-quantile", type=float, default=SHARE_QUANTILE,
+                   help="mimic bots' campaign share quantile (0 with --replay-fraction 1: pre-2026-10-27)")
+    p.add_argument("--replay-fraction", type=float, default=REPLAY_FRACTION)
     args = p.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    real = load_events(args.tsv, args.start, args.end)
-    real.to_parquet(out / "real.parquet")
-    summary = {"window": [args.start, args.end], "real_plays": len(real),
-               "real_users": real["user_id"].nunique(), "dropped_rows": real.attrs["dropped"]}
-    print(f"slice: {len(real):,} plays, {summary['real_users']} users "
-          f"({summary['dropped_rows']} malformed rows dropped from the full file)")
+    if args.real:
+        real = pd.read_parquet(args.real)
+        real.attrs["dropped"] = None
+    elif args.tsv and args.start and args.end:
+        real = load_events(args.tsv, args.start, args.end)
+        real.to_parquet(out / "real.parquet")
+    else:
+        p.error("give --real, or --tsv with --start and --end")
+    summary = {"window": [args.start, args.end] if not args.real else args.real, "real_plays": len(real),
+               "real_users": real["user_id"].nunique(), "dropped_rows": real.attrs["dropped"],
+               "share_quantile": args.share_quantile, "replay_fraction": args.replay_fraction}
+    dropped = "" if args.real else f" ({summary['dropped_rows']} malformed rows dropped from the full file)"
+    print(f"slice: {len(real):,} plays, {summary['real_users']} users{dropped}")
 
     dilutions, checks = [], []
-    for level in LEVELS:
-        labeled = inject(real, level, args.campaigns, args.streams, seed=args.seed)
+    for level in args.levels:
+        labeled = inject(real, level, args.campaigns, args.streams, seed=args.seed,
+                         share_quantile=args.share_quantile, replay_fraction=args.replay_fraction)
         labeled[labeled["is_injected"]].to_parquet(out / f"injected_{level}.parquet")
         dilutions.append(dilution_report(labeled))
         # One user split is noisy when a level has only a few dozen bots, so report three.

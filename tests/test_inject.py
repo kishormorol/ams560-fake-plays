@@ -10,7 +10,8 @@ def test_labels_ids_and_window(real, level):
     fake = out[out["is_injected"]]
     assert len(out) - len(fake) == len(real)
     assert fake["campaign_id"].nunique() == 3 and (fake["level"] == level).all()
-    assert not set(fake["user_id"]) & set(real["user_id"])
+    hijacked = set(fake["user_id"]) & set(real["user_id"])
+    assert hijacked == (set(fake["user_id"]) if level == "takeover" else set())
     assert fake["ts"].between(real["ts"].min(), real["ts"].max() + np.timedelta64(1, "s")).all()
     assert out["ts"].is_monotonic_increasing
     camp = fake[fake["campaign_track"]]
@@ -40,7 +41,9 @@ def test_subtlety_gradient(real):
 
 
 def test_subtle_bots_look_like_real_users(real):
-    out = inject(real, "subtle", n_campaigns=2, streams_per_campaign=200, seed=0)
+    # The original full-volume copy: every bot's campaign share is a real user's top-artist share.
+    out = inject(real, "subtle", n_campaigns=2, streams_per_campaign=200, seed=0,
+                 share_quantile=0, replay_fraction=1)
     bots = out[out["is_injected"]]
     real_plays = real.groupby("user_id").size()
     bot_plays = bots.groupby("user_id").size()
@@ -103,3 +106,55 @@ def test_llm_titles_come_from_disjoint_pool_halves(real):
     assert set(camp["track"]) | set(camp["artist"]) <= set(_llm_pool()[0::2])
     with pytest.raises(ValueError):
         generate_titles("llm", 10_000, [], rng)
+
+
+def test_lighter_subtle_bots_keep_dilution(real):
+    old = inject(real, "subtle", n_campaigns=2, streams_per_campaign=200, seed=0,
+                 share_quantile=0, replay_fraction=1)
+    new = inject(real, "subtle", n_campaigns=2, streams_per_campaign=200, seed=0,
+                 share_quantile=0.75, replay_fraction=0.5)
+    for out in (old, new):  # same campaign plays, so the same dilution per campaign
+        assert (out[out["campaign_track"]].groupby("campaign_id").size() == 200).all()
+    old_fake, new_fake = old[old["is_injected"]], new[new["is_injected"]]
+    assert new_fake["user_id"].nunique() < old_fake["user_id"].nunique()
+    assert len(new_fake) < 0.7 * len(old_fake)  # far fewer cover plays
+    default = inject(real, "subtle", n_campaigns=2, streams_per_campaign=200, seed=0)
+    assert default["is_injected"].sum() < 0.8 * len(old_fake)  # the default is lighter too
+    with pytest.raises(ValueError):
+        inject(real, "subtle", n_campaigns=1, streams_per_campaign=50, replay_fraction=0)
+
+
+def test_share_pool_quantile(real):
+    from fakeplays.inject import _share_pool
+    pool_all, pool_top = _share_pool(real, 0), _share_pool(real, 0.75)
+    assert len(pool_all) == real["user_id"].nunique()
+    assert pool_top.min() >= np.quantile(pool_all, 0.75) and set(pool_top) <= set(pool_all)
+
+
+def test_takeover_hijacks_real_accounts_while_idle(real):
+    from fakeplays.inject import TAKEOVER_IDLE
+    out = inject(real, "takeover", n_campaigns=3, streams_per_campaign=150, seed=0)
+    fake = out[out["is_injected"]]
+    assert set(fake["user_id"]) <= set(real["user_id"])  # no new accounts
+    assert fake["campaign_track"].all()  # the owner's own plays are the cover
+    assert (fake.groupby("campaign_id").size() == 150).all()
+    assert (fake.groupby("user_id")["campaign_id"].nunique() == 1).all()  # one campaign per account
+    assert fake["artist_id"].str.startswith("fake_artist_").all()
+    for user, plays in fake.groupby("user_id"):
+        own = real.loc[real["user_id"] == user, "ts"].sort_values().to_numpy()
+        t = plays["ts"].to_numpy()
+        pos = np.searchsorted(own, t)
+        nearest = np.minimum(np.abs(own[np.minimum(pos, len(own) - 1)] - t),
+                             np.abs(t - own[np.maximum(pos - 1, 0)]))
+        assert (nearest / np.timedelta64(1, "s") >= TAKEOVER_IDLE).all()  # owner idle
+    # The campaign artist ends up about as dominant as a real listener's favorite artist.
+    real_plays = real.groupby("user_id").size()
+    real_top = real.groupby(["user_id", "artist"]).size().groupby(level=0).max() / real_plays
+    hijacked = fake.groupby("user_id").size()
+    share = hijacked / (hijacked + real_plays.reindex(hijacked.index))
+    assert share.max() <= real_top.max() + 0.05
+
+
+def test_takeover_runs_out_of_accounts(real):
+    with pytest.raises(ValueError, match="ran out"):
+        inject(real, "takeover", n_campaigns=5, streams_per_campaign=5000, seed=0)
