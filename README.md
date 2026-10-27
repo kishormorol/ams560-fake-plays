@@ -31,7 +31,7 @@ official host `mtg.upf.edu` was unreachable on 2026-10-25, so the file came from
 ## Run
 
 ```
-python3.12 -m venv .venv && .venv/bin/pip install numpy pandas pyarrow scikit-learn pytest
+python3.12 -m venv .venv && .venv/bin/pip install numpy pandas pyarrow scikit-learn pytest cloudpickle
 .venv/bin/pip install torch transformers   # only for the DistilBERT variant (--bert)
 .venv/bin/python -m pytest
 .venv/bin/python -m fakeplays.run --tsv data/lastfm-1k/userid-timestamp-artid-artname-traid-traname.tsv \
