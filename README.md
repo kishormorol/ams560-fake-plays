@@ -525,7 +525,7 @@ made no false action. The review queue made none under any policy.
 
 **D4 on one other pair** (`python -u -m fakeplays.live --parts data/quarters --pair 2007-10
 --level mixed --backends thread process --loads 1.5 3 --trigger-loads --out out/live_pair_2007-10`;
-seed 0; 377 test account-months; log `out/live_pair_2007-10.log`). The run waited for a quiet machine
+seed 0; 382 test account-months, 93 bots; log `out/live_pair_2007-10.log`). The run waited for a quiet machine
 (no other Python above 30% CPU for 60 s). Only macOS daemons overlapped it. Two earlier attempts
 overlapped other projects' jobs (`out/live_pair_2007-10_try1`, `_try2`). Costs: cheap 0.59 ms, full
 12.0 ms. Capacity: thread 74 rps, process 258 rps (3.5×). Loads are relative to 74 rps. 5 runs of 5 s:
