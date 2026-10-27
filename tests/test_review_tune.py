@@ -1,0 +1,81 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from fakeplays.detector import inject_monthly, split
+from fakeplays.review_tune import (DEFAULTS, calibration_scores, evaluate, grid_search, pick,
+                                   scale_budgets, tuned_policy)
+
+
+def frame(pb, pt, label, prefix="u", seed=0):
+    rng = np.random.default_rng(seed)
+    pb, pt, label = np.asarray(pb, float), np.asarray(pt, float), np.asarray(label, bool)
+    return pd.DataFrame({"user_id": [f"{prefix}{i}" for i in range(len(label))], "month": "2008-10",
+                         "label": label, "fake_streams": np.where(label, rng.integers(100, 1000, len(label)), 0),
+                         "p_behavioral": pb, "p_textual": pt, "p_combined": (pb + pt) / 2})
+
+
+def confident(prefix, seed, n_bot=30, n_real=150):
+    """Bots where both scorers are fairly sure (0.65-0.99); a few real accounts score 0.55-0.65
+    on both, so auto-flagging below 0.65 starts acting on real users."""
+    rng = np.random.default_rng(seed)
+    pb = np.r_[rng.uniform(0.65, 0.99, n_bot), rng.uniform(0.55, 0.65, 5), rng.uniform(0, 0.5, n_real)]
+    pt = np.r_[rng.uniform(0.65, 0.99, n_bot), rng.uniform(0.55, 0.65, 5), rng.uniform(0, 0.5, n_real)]
+    return frame(pb, pt, np.r_[np.ones(n_bot), np.zeros(5 + n_real)], prefix, seed)
+
+
+def test_scale_budgets_keeps_the_share():
+    assert scale_budgets([5, 10, 20, 40], 537, 420) == [6, 13, 26, 51]
+    assert scale_budgets([1], 10, 1000) == [1]
+
+
+def test_pick_respects_auto_flag_precision_floor():
+    table = grid_search(confident("c", 1), [5, 10])
+    best = pick(table)
+    # Below 0.65 auto-flag also acts on the real accounts at 0.55-0.65: infeasible. 0.65 and 0.7
+    # both reach recall 1 (0.7 auto-flags 25 bots, the budget catches the rest); ties go to the
+    # setting closer to the defaults.
+    assert not table.loc[table["hi"] < 0.65, "feasible"].any()
+    assert table.loc[table["hi"] >= 0.65, "feasible"].all()
+    assert best["hi"] == 0.7
+
+
+def test_pick_prefers_defaults_on_ties():
+    flat = pd.DataFrame({"hi": [0.5, 0.9], "lo": [0.1, 0.1], "weight": [0.5, 0.5], "recall": [0.4, 0.4],
+                         "stream_recall": [0.5, 0.5], "feasible": [True, True]})
+    assert pick(flat) == DEFAULTS
+    with pytest.raises(ValueError):
+        pick(flat.assign(feasible=False))
+
+
+def test_tuned_policy_respects_budget_and_auto_flags():
+    scored = confident("t", 2)
+    reviewed, auto = tuned_policy(0.65, 0.1, 0.5)(scored, 10)
+    assert len(reviewed) == 10 and len(auto) == 30 and not set(reviewed) & set(auto)
+
+
+def test_evaluate_tunes_on_calibration_only():
+    cal, test = confident("cal", 3), confident("test", 4)
+    res, params, table, budgets = evaluate(test, cal, budgets=(5, 10))
+    assert set(res["policy"]) == {"top_combined", "joint_uncertainty", "joint_uncertainty_auto",
+                                  "joint_tuned"}
+    assert len(res) == 8 and (res["reviewed"] <= res["budget"]).all()
+    # Scrambling the test labels changes the scores of every policy but never the chosen setting.
+    rng = np.random.default_rng(0)
+    scrambled = test.assign(label=rng.permutation(test["label"].to_numpy()))
+    assert evaluate(scrambled, cal, budgets=(5, 10))[1] == params
+    with pytest.raises(ValueError):
+        evaluate(cal, cal)
+
+
+def test_calibration_scores_are_out_of_fold_training_accounts(real):
+    two_months = pd.concat([real, real.assign(ts=real["ts"] + pd.Timedelta(days=31))], ignore_index=True)
+    labeled = inject_monthly(two_months, "mixed", n_campaigns=4, streams_per_campaign=200, seed=0)
+    cal = calibration_scores(labeled, seed=0, split_at="2008-02-01")
+    acc = split(labeled, 0, "2008-02-01")
+    train = acc[acc["part"] == "train"]
+    assert len(cal) == len(train) and (cal["month"] < "2008-02").all()
+    assert not set(cal["user_id"]) & set(cal.attrs["test_users"])
+    for col in ["p_behavioral", "p_textual", "p_combined"]:
+        assert cal[col].between(0, 1).all()
+    assert cal["label"].any() and not cal["label"].all()
