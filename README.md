@@ -393,7 +393,217 @@ recall by at most about 0.18 at 1.5× and 0.02 at 3× and 6×.
 This reproduces the Sep–Oct 2008 complementarity result across 2006–2009 (dev slice: behavioral
 0.838 / 0.544, combined 0.974 / 0.916). All 18 single runs gave combined recall 0.81 or higher.
 
+## Follow-ups (2026-10-27)
+
+Three follow-ups to D3/D4: D4 with the DistilBERT title model, D3/D4 on month pairs outside Sep–Oct
+2008, and D3/D4 with lighter bots and account takeover. 93 tests pass. Runs were made one at a time,
+but the machine was not always quiet: other projects' jobs (pytest runs, a 7-process job from
+another repository) and macOS daemons (`mediaanalysisd`, `ANECompilerService`, one core each) ran
+during some D4 runs. A sampler wrote every process above 30% CPU, with its working directory, to
+`out/loadavg.log` every 10–30 s. D4 runs that overlapped another project's job were rerun or are
+marked below. Runs that overlapped only the daemons are kept. Contaminated first attempts are kept
+for reference in `out/*_try*`, `out/live_bert_loaded*` and `out/live_bert_cap1s*`.
+
+New options: `live --bert` (serve the stacked DistilBERT detector as the full scorer),
+`--bert-device` (default `cpu`), `--parts/--pair` (a month pair via `pairs.inject_pair`),
+`--share-quantile`, an empty `--trigger-loads` (no trigger sweep), `--capacity-seconds` and
+`--fit-cache`. `load_runs.csv` rows now carry `t_start`/`t_end`. `review_tune --fit` fits D2's test
+scores in-process instead of reading them from files. `--pairs` runs on month pairs and implies
+`--fit`. `--share-quantile` and `--level takeover` select the variants. `bert.BertTitleScorer` makes the
+BERT title model picklable; a pickled copy is always moved to the CPU.
+
+### 1. D4 with the DistilBERT title model
+
+```
+python -u -m fakeplays.live --level mixed --bert --backends thread process --loads 0.5 1.5 3 \
+    --trigger-loads --capacity-seconds 30 --fit-cache out/live_bert_fit.pkl --out out/live_bert
+# same with --duration 30 --out out/live_bert_30s (reads the cached fit)
+```
+
+D2 with `bert=True` was fit once (mixed, seed 0; 420 test account-months, 103 bots). The BERT model
+was fine-tuned on MPS. **It is served on the CPU in both backends, with one torch thread per worker.**
+The CPU copy is the same model as the MPS one, and serving on the CPU lets the thread pool and the
+process children run the same code. MPS was not faster per request in the two runs where we measured
+it (1.85 s and 2.08 s). Both of those runs shared the machine (`out/live_bert_cap1s/costs.csv`,
+`out/live_bert_loaded/costs.csv`).
+
+Single-request cost (one thread, first 200 test requests; `out/live_bert/costs.csv`):
+
+| Scorer | ms per request |
+|---|---|
+| cheap (behavioral) | 0.73 |
+| full, n-gram title model | 13.7 |
+| full, DistilBERT title model (CPU) | 1,772 |
+
+A request scores every distinct track and artist string of the account-month, and DistilBERT costs
+about 130× the n-gram model per request. The n-gram cost moved between runs in this session
+(12.0–28.7 ms; 22.4 ms in the quiet run above), so compare ratios, not absolute times across sections.
+
+**Capacity.** The thread pool reaches 0.64 rps and the process pool 0.62 rps (4 workers; children
+used 272–314 MB RSS each, so 4 copies fit in 8 GB). With n-gram titles, the numbers were 43 and
+132 rps. The process pool brings no gain with BERT: torch releases the GIL, so threads already run
+the model in parallel. Four concurrent workers reach only about 1.1× the single-thread rate
+(4 / 1.77 s would be 2.3 rps). The 1-s capacity window used so far is shorter than one BERT request,
+so `--capacity-seconds 30` was used. With a 1 s window, the process pool measured 0.74 rps
+(`out/live_bert_cap1s/`).
+
+**Load × policy, 5 runs of 5 s** (`out/live_bert/load_runs.csv`, log `out/live_bert.log`). Loads are
+fractions of the BERT thread capacity (0.64 rps), so a 5 s run holds only 1.8 / 5.0 / 9.2 requests
+on average at 0.5× / 1.5× / 3×. 4 of 5 runs at 0.5× and 2 of 5 at 1.5× held no bot, so recall averages
+over fewer runs and has no CI there. Only `mediaanalysisd` overlapped this run.
+
+| Backend | Load | Policy | p99 (ms) | Full share | Bot recall | Recall within 1 s |
+|---|---|---|---|---|---|---|
+| thread | 0.5× | static / bp | 344 / 342 | 1.00 / 1.00 | 1.00 / 1.00 | 1.00 / 1.00 |
+| thread | 1.5× | static / bp | 4,812 ± 5,401 / 4,811 ± 5,361 | 1.00 / 1.00 | 1.00 / 1.00 | 0.89 / 0.89 |
+| thread | 3× | static | 10,407 ± 3,769 | 1.00 | 1.00 | 0.65 ± 0.41 |
+| thread | 3× | backpressure | 8,912 ± 2,634 | 0.88 | 1.00 | 0.74 ± 0.35 |
+| process | 0.5× | static / bp | 720 / 427 | 1.00 / 1.00 | 1.00 / 1.00 | 0.50 / 1.00 |
+| process | 1.5× | static / bp | 7,248 ± 8,292 / 6,394 ± 7,368 | 1.00 / 1.00 | 1.00 / 1.00 | 0.61 ± 0.24 / 0.39 ± 0.86 |
+| process | 3× | static | 12,115 ± 4,220 | 1.00 | 1.00 | 0.58 ± 0.33 |
+| process | 3× | backpressure | 10,818 ± 2,773 | 0.87 | 1.00 | 0.39 ± 0.29 |
+
+**Same with 30 s runs** (`out/live_bert_30s/load_runs.csv`, log `out/live_bert_30s.log`; 9.2 / 26.8 / 52.4
+requests per run). Capacity was 0.64 rps for the thread reference and 0.57 rps for the process pool.
+*Contaminated in part.* During the thread-pool runs, another project's pytest (02:50–02:52) and a
+7-process job from `facct2027-rights-bench` (03:07–03:09, 03:12–03:13) used 1–5 cores
+(`out/loadavg.log`). The run predates the `t_start` column, so the affected cells cannot be named.
+
+| Backend | Load | Policy | p99 (ms) | Full share | Bot recall | Recall within 1 s |
+|---|---|---|---|---|---|---|
+| thread | 0.5× | static | 6,907 ± 2,594 | 1.00 | 1.00 | 0.86 ± 0.27 |
+| thread | 0.5× | backpressure | 6,363 ± 2,916 | 0.98 | 1.00 | 0.95 ± 0.14 |
+| thread | 1.5× | static | 31,969 ± 20,922 | 1.00 | 1.00 | 0.40 ± 0.29 |
+| thread | 1.5× | backpressure | 18,032 ± 7,091 | 0.71 | 1.00 | 0.72 ± 0.25 |
+| thread | 3× | static | 74,134 ± 7,192 | 1.00 | 1.00 | 0.17 ± 0.07 |
+| thread | 3× | backpressure | 23,105 ± 12,508 | 0.41 | 0.83 ± 0.08 | 0.52 ± 0.17 |
+| process | 0.5× | static | 7,205 ± 3,041 | 1.00 | 1.00 | 0.73 ± 0.37 |
+| process | 0.5× | backpressure | 7,134 ± 3,260 | 0.96 | 1.00 | 0.91 ± 0.16 |
+| process | 1.5× | static | 37,142 ± 25,066 | 1.00 | 1.00 | 0.38 ± 0.33 |
+| process | 1.5× | backpressure | 18,878 ± 5,492 | 0.70 | 0.93 ± 0.08 | 0.48 ± 0.12 |
+| process | 3× | static | 97,877 ± 21,156 | 1.00 | 1.00 | 0.07 ± 0.08 |
+| process | 3× | backpressure | 19,722 ± 5,686 | 0.41 | 0.83 ± 0.08 | 0.38 ± 0.22 |
+
+Compared with the n-gram detector (quiet run above, the same loads relative to its own capacity):
+
+- **Serving is the bottleneck.** BERT has 1/67 of the n-gram thread capacity and 1/210 of the n-gram
+  process capacity. Recall with every request scored is 1.00 (n-gram 0.96),
+  but at 1.5× static BERT keeps 0.40 within 1 s on threads (n-gram 0.54) and 0.38 on processes
+  (n-gram 0.96).
+- **The 50 ms trigger does not fit a scorer whose single requests take seconds.** p99 stays in the
+  seconds at every load, including 0.5×, because one heavy account-month occupies a worker for several
+  seconds. In the 30 s runs, backpressure still lifts recall within 1 s over static at 1.5× and 3× on
+  both backends (in the thin 5 s runs not always), but by far less than
+  with n-gram titles: a fallback request still waits behind BERT requests already in service.
+- **The process pool does not help BERT** (0.57–0.62 vs 0.64–0.69 rps). With n-gram titles it gave
+  3.1×. Making BERT servable needs per-string score caching (catalog titles repeat across accounts)
+  or a GPU batcher, not more processes. Neither is implemented.
+
+### 2. D3 and D4 on month pairs
+
+**D3** (`python -u -m fakeplays.review_tune --pairs 2006-04 2006-10 2007-04 2007-10 2008-04 2009-01
+--level mixed --seeds 3 --out out/review_pairs`, log `out/review_pairs.log`). All six pairs of
+`fakeplays.pairs`, default injector, mixed, 3 seeds = 18 runs. Each run fits D2's test scores and the
+out-of-fold calibration frame, tunes on calibration, and tests once on the test month. Outputs are
+`test_results.csv`, `summary.csv`, `by_pair.csv`, `chosen.csv`, `grid.csv` and `scores_<pair>_seed<k>.parquet`.
+Mean over the 18 runs, bot / fake-stream recall:
+
+| Policy | 5 | 10 | 20 | 40 | Auto-flagged per run | False actions (18 runs) |
+|---|---|---|---|---|---|---|
+| top_combined | 0.058 / 0.115 | 0.117 / 0.200 | 0.234 / 0.333 | 0.468 / 0.559 | 0 | 0 |
+| joint_uncertainty | 0.058 / 0.051 | 0.117 / 0.103 | 0.234 / 0.208 | 0.467 / 0.416 | 0 | 0 |
+| joint_uncertainty_auto (0.9 / 0.1 / 0.5) | 0.130 / 0.182 | 0.188 / 0.235 | 0.305 / 0.339 | 0.538 / 0.547 | 6.1 | 0 |
+| joint_tuned | 0.277 / 0.390 | 0.335 / 0.442 | 0.452 / 0.544 | 0.684 / 0.745 | 19.4 | 10 |
+
+At budget 40, the tuned policy beats `top_combined` in every pair (pair means 0.656–0.716 vs
+0.444–0.499). This reproduces the Sep–Oct 2008 result (0.692 / 0.760 at 40). Chosen auto-flag
+thresholds were 0.3–0.55, with auto-clear always 0.1 and the weight anywhere from 0 to 8.
+**The cost the earlier section warned about appears here:** 10 of 349 tuned auto-flags (2.9%) hit
+real accounts, in 4 of 18 runs (2007-04 s2: 1, 2007-10 s2: 6, 2008-04 s1: 1, 2009-01 s1: 2). The
+calibration floor is 99% auto-flag precision, and October 2008 had none. The untuned 0.9 auto-flag
+made no false action. The review queue made none under any policy.
+
+**D4 on one other pair** (`python -u -m fakeplays.live --parts data/quarters --pair 2007-10
+--level mixed --backends thread process --loads 1.5 3 --trigger-loads --out out/live_pair_2007-10`;
+seed 0; 377 test account-months; log `out/live_pair_2007-10.log`). The run waited for a quiet machine
+(no other Python above 30% CPU for 60 s). Only macOS daemons overlapped it. Two earlier attempts
+overlapped other projects' jobs (`out/live_pair_2007-10_try1`, `_try2`). Costs: cheap 0.59 ms, full
+12.0 ms. Capacity: thread 74 rps, process 258 rps (3.5×). Loads are relative to 74 rps. 5 runs of 5 s:
+
+| Backend | Load | Policy | p99 (ms) | Full share | Bot recall | Recall within 1 s |
+|---|---|---|---|---|---|---|
+| thread | 1.5× | static | 2,086 ± 532 | 1.00 | 0.907 | 0.505 ± 0.113 |
+| thread | 1.5× | backpressure | 124 ± 7 | 0.62 | 0.772 ± 0.044 | 0.772 ± 0.044 |
+| thread | 3× | static | 9,131 ± 612 | 1.00 | 0.911 | 0.111 ± 0.004 |
+| thread | 3× | backpressure | 117 ± 9 | 0.30 | 0.681 ± 0.017 | 0.681 ± 0.017 |
+| process | 1.5× | static / bp | 48 ± 4 / 51 ± 7 | 1.00 / 1.00 | 0.907 | 0.907 |
+| process | 3× | static | 213 ± 126 | 1.00 | 0.911 | 0.911 |
+| process | 3× | backpressure | 77 ± 5 | 0.92 | 0.886 ± 0.010 | 0.886 ± 0.010 |
+
+The picture from Sep–Oct 2008 holds: on threads, static keeps half of recall within 1 s at 1.5×
+and a tenth at 3×, while backpressure keeps 0.77 and 0.68. The process pool serves the full detector
+to 3× with recall within 1 s at 0.91. Recall CIs below 0.01 are left out.
+
+### 3. Lighter bots and takeover on Sep–Oct 2008
+
+**D3** (`python -u -m fakeplays.review_tune --fit --level mixed --share-quantile 0.9 --seeds 3 --out
+out/review_lighter` and `--fit --level takeover --seeds 3 --out out/review_takeover`; logs
+`out/review_lighter.log`, `out/review_takeover.log`). Mean of 3 seeds, bot / fake-stream recall:
+
+| Variant | Policy | 5 | 10 | 20 | 40 | Auto-flagged | False actions (3 seeds) |
+|---|---|---|---|---|---|---|---|
+| mixed, lighter | top_combined | 0.084 / 0.278 | 0.168 / 0.471 | 0.330 / 0.585 | 0.660 / 0.802 | 0 | 0 |
+| mixed, lighter | joint_uncertainty | 0.084 / 0.117 | 0.168 / 0.180 | 0.330 / 0.278 | 0.654 / 0.473 | 0 | 0 |
+| mixed, lighter | joint_uncertainty_auto | 0.227 / 0.513 | 0.311 / 0.576 | 0.473 / 0.674 | 0.797 / 0.869 | 8.7 | 0 |
+| mixed, lighter | joint_tuned | 0.260 / 0.550 | 0.344 / 0.602 | 0.512 / 0.701 | 0.814 / 0.879 | 10.7 | 0 |
+| takeover | top_combined | 0.141 / 0.184 | 0.296 / 0.352 | 0.494 / 0.563 | 0.807 / 0.823 | 0 | 0 |
+| takeover | joint_uncertainty | 0.106 / 0.078 | 0.232 / 0.171 | 0.456 / 0.476 | 0.807 / 0.830 | 0 | 0 |
+| takeover | joint_uncertainty_auto | 0.106 / 0.078 | 0.232 / 0.171 | 0.456 / 0.476 | 0.807 / 0.830 | 0 | 0 |
+| takeover | joint_tuned | 0.170 / 0.212 | 0.301 / 0.367 | 0.533 / 0.587 | 0.807 / 0.830 | 2.3 | 2 |
+
+Test months hold 56–63 bots (lighter) and 25–33 hijacked accounts (takeover) in 371–373 and 311
+account-months. With lighter bots, the untuned auto-flag already captures most of the tuned policy's gain
+(0.797 vs 0.814 at 40), and tuning took no false action. On takeover the textual score is weak (D2
+text AP 0.100), so both scorers never reach 0.9 together and the untuned auto-flag never fires. The
+tuned thresholds (auto-flag 0.4 / 0.3 / 0.9 by seed) auto-flagged 7 accounts, 2 of them real
+(precision 5/7). At 40 the budget covers almost every takeover account, so all policies tie at
+0.807. The disagreement-first queue loses to `top_combined` at small budgets in both variants.
+
+**D4** (`python -u -m fakeplays.live --level mixed --share-quantile 0.9 --backends thread process
+--loads 1.5 3 --trigger-loads --out out/live_lighter` and `--level takeover ... --out
+out/live_takeover`; seed 0, 5 runs of 5 s). Only macOS daemons (one core at a time) and Chrome
+overlapped these runs (`out/loadavg.log`, 02:16–02:26).
+
+| Variant | Costs cheap / full (ms) | Capacity thread / process (rps) |
+|---|---|---|
+| mixed, lighter (373 test, 63 bots) | 0.72 / 12.4 | 76 (74 own) / 230 |
+| takeover (311 test, 25 bots) | 0.61 / 14.2 | 59 (62 own) / 212 |
+
+| Variant | Backend | Load | Policy | p99 (ms) | Full share | Bot recall | Recall within 1 s |
+|---|---|---|---|---|---|---|---|
+| lighter | thread | 1.5× | static | 2,731 ± 546 | 1.00 | 0.989 | 0.439 ± 0.113 |
+| lighter | thread | 1.5× | backpressure | 140 ± 14 | 0.58 | 0.957 ± 0.021 | 0.957 ± 0.021 |
+| lighter | thread | 3× | static | 10,577 ± 571 | 1.00 | 0.984 | 0.111 ± 0.010 |
+| lighter | thread | 3× | backpressure | 122 ± 8 | 0.29 | 0.906 ± 0.012 | 0.906 ± 0.012 |
+| lighter | process | 1.5× | static / bp | 66 ± 3 / 67 ± 7 | 1.00 / 1.00 | 0.989 | 0.989 |
+| lighter | process | 3× | static | 610 ± 374 | 1.00 | 0.984 | 0.983 |
+| lighter | process | 3× | backpressure | 101 ± 6 | 0.82 | 0.949 ± 0.014 | 0.949 ± 0.014 |
+| takeover | thread | 1.5× | static | 1,389 ± 616 | 1.00 | 0.471 ± 0.017 | 0.382 ± 0.150 |
+| takeover | thread | 1.5× | backpressure | 141 ± 7 | 0.66 | 0.448 ± 0.030 | 0.448 ± 0.030 |
+| takeover | thread | 3× | static | 7,903 ± 660 | 1.00 | 0.480 | 0.082 ± 0.009 |
+| takeover | thread | 3× | backpressure | 139 ± 12 | 0.34 | 0.436 ± 0.021 | 0.436 ± 0.021 |
+| takeover | process | 1.5× | static / bp | 70 ± 4 / 71 ± 2 | 1.00 / 1.00 | 0.471 ± 0.017 | 0.471 ± 0.017 |
+| takeover | process | 3× | static | 109 ± 29 | 1.00 | 0.480 | 0.480 |
+| takeover | process | 3× | backpressure | 95 ± 3 | 0.95 | 0.472 ± 0.008 | 0.472 ± 0.008 |
+
+The serving pattern holds for both variants: backpressure keeps p99 near 100–140 ms, and on threads
+it beats static on recall within 1 s at 1.5× and 3×. The cost of the fallback depends on the
+variant. With lighter bots, the behavioral model alone catches most bots (D2 behavioral AP 0.969),
+so backpressure loses little: 0.906 at 3× on threads. On takeover, recall is low under any policy
+(about 0.47 at 1% FPR), and the cheap scorer loses almost nothing because the textual half adds little.
+
 ## Not in D1 yet
 
-- D3–D4 at full scale and with lighter bots.
+- D3–D4 at full scale (month pairs and the lighter/takeover variants are covered in Follow-ups).
+- DistilBERT serving with per-string score caching or GPU batching.
 - The full-scale D1 table (`fakeplays.full`) has not been re-run with lighter bots or `takeover`.

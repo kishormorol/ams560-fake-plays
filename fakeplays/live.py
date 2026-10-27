@@ -167,6 +167,7 @@ def experiment(test, requests, cheap, full, loads, repeats, duration_s, workers=
                deadlines=DEADLINES_MS, threads_per_worker=None, full_col="p_combined",
                capacity_s=1.0):
     """One row per run: latency, full-scorer share, recall and deadline recall under load.
+    ``t_start``/``t_end`` (Unix time) let a run be matched against a log of other load on the machine.
 
     Loads are fractions of ``base_rps`` (default: this pool's own measured capacity). With
     ``pool``, requests are scored in its child processes, which hold the same ``requests``.
@@ -182,12 +183,13 @@ def experiment(test, requests, cheap, full, loads, repeats, duration_s, workers=
     for load in loads:
         for policy in policies:
             for rep in range(repeats):
+                t_start = time.time()
                 r = run(load * base, duration_s, policy, workers, cheap, full, requests=requests,
                         high_ms=high_ms, low_ms=high_ms / 5, seed=rep, detail=True, pool=pool,
                         threads_per_worker=threads_per_worker)
                 used, lat = r.pop("used_full"), r.pop("latency_ms")
                 rows.append({"load": load, "high_ms": high_ms, "rep": rep, "capacity_rps": cap,
-                             "base_rps": base, **r,
+                             "base_rps": base, "t_start": t_start, "t_end": time.time(), **r,
                              **recall_under_load(test, used, thr_cheap, thr_full, lat, deadlines,
                                                  full_col)})
     return pd.DataFrame(rows)
