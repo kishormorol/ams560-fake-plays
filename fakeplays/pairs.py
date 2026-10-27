@@ -16,6 +16,7 @@ from pathlib import Path
 import pandas as pd
 
 from .detector import _score, _table, inject_monthly
+from .inject import SHARE_QUANTILE
 from .full import load_quarter
 
 # One pair per half-year across the file, train month first. 2005 is too thin (113-218 users per
@@ -39,11 +40,12 @@ def load_pair(parts_dir, train_month):
     return df.sort_values(["ts", "user_id"], kind="stable").reset_index(drop=True)
 
 
-def run_pair(real, train_month, level, seed=0, n_campaigns=10, stream_share=STREAM_SHARE, bert=False):
+def run_pair(real, train_month, level, seed=0, n_campaigns=10, stream_share=STREAM_SHARE, bert=False,
+             share_quantile=SHARE_QUANTILE):
     """D2 metrics for one pair: one row per scorer, plus the pair, level, seed and sizes."""
     test_month = next_month(train_month)
     streams = max(int(round(stream_share * len(real) / 2)), 50)
-    labeled = inject_monthly(real, level, n_campaigns, streams, seed=seed)
+    labeled = inject_monthly(real, level, n_campaigns, streams, seed=seed, share_quantile=share_quantile)
     test = _score(labeled, seed, split_at=f"{test_month}-01", bert=bert)
     return _table(test).assign(train_month=train_month, test_month=test_month, level=level,
                                seed=seed, real_plays=len(real), streams_per_campaign=streams,
@@ -58,6 +60,8 @@ def main(argv=None):
     p.add_argument("--levels", nargs="+", default=["mixed"])
     p.add_argument("--seeds", type=int, default=3)
     p.add_argument("--out", default="out/pairs")
+    p.add_argument("--share-quantile", type=float, default=SHARE_QUANTILE,
+                   help="0.9 = lighter mimic bots (see inject._mimic_bots)")
     args = p.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -69,7 +73,7 @@ def main(argv=None):
         for level in args.levels:
             for seed in range(args.seeds):
                 t0 = time.time()
-                t = run_pair(real, month, level, seed)
+                t = run_pair(real, month, level, seed, share_quantile=args.share_quantile)
                 tables.append(t)
                 pd.concat(tables).to_csv(out / "pairs.csv", index=False)  # keep partial results
                 main_rows = t[~t["ablation"]].set_index("scorer")

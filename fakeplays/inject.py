@@ -10,10 +10,10 @@ Three subtlety levels vary the behavioral and the textual signal together:
 - ``subtle`` — each bot replays a real user's own listening from the slice, shifted by whole
   weeks, with a share of its plays switched to campaign tracks. That share is drawn from how much
   real users favor their top artist, so volume, timing, diversity and concentration all look like a
-  real account. Titles come from a word-level Markov chain trained on real titles. By default
-  that share comes from the top decile of real users (``SHARE_QUANTILE``), so a campaign needs
-  fewer bots and fewer cover plays for the same dilution; ``REPLAY_FRACTION`` can also thin the
-  replayed plays (see ``_mimic_bots``).
+  real account. Titles come from a word-level Markov chain trained on real titles. Setting
+  ``share_quantile=0.9`` draws that share from the top decile of real users instead (the lighter-bot
+  variant), so a campaign needs fewer bots and cover plays for the same dilution;
+  ``REPLAY_FRACTION`` can also thin the replayed plays (see ``_mimic_bots``).
 - ``mixed``  — the complementarity test: campaigns alternate between ``subtle`` behavior with
   ``crude`` titles and ``medium`` behavior with ``subtle`` titles (see ``MIXED``), so each
   signal alone can catch only half of them.
@@ -52,10 +52,11 @@ MIN_TEMPLATE_PLAYS = 20  # real users with fewer plays in the slice are not copi
 # share from real users' top-artist shares at or above this quantile. 0 draws from every real user
 # and, with REPLAY_FRACTION = 1, reproduces the injector before 2026-10-27, where a subtle bot
 # replayed a real user's full volume and injected plays were 25% of the Sep-Oct 2008 slice.
-SHARE_QUANTILE = 0.9
+SHARE_QUANTILE = 0.0
 # Share of a template user's non-campaign plays a mimic bot replays (1 = all of them). Below 1 a
 # bot is lighter but more concentrated than the user it copies, so the default keeps 1.
 REPLAY_FRACTION = 1.0
+TAKEOVER_SHARE_QUANTILE = 0.9  # a hijacked account's campaign share comes from the top decile
 TAKEOVER_IDLE = 30 * 60  # seconds: a hijacker streams only this far from the owner's own plays
 
 _TEMPLATE_WORDS = ["Lofi", "Chill", "Sleep", "Study", "Relaxing", "Ambient", "Focus", "Rain"]
@@ -253,7 +254,7 @@ def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_ca
     fall outside the slice's window are dropped, so a campaign can land a little under target.
     ``title_part`` is passed to ``generate_titles`` (only the ``llm`` titles use it).
     ``share_quantile`` and ``replay_fraction`` set how heavy mimic bots are (see ``_mimic_bots``);
-    ``share_quantile`` also sets how much a ``takeover`` campaign takes of each hijacked account.
+    A ``takeover`` campaign always draws its share from the top decile (``TAKEOVER_SHARE_QUANTILE``).
     """
     if level not in LEVELS:
         raise ValueError(f"unknown level {level!r}; expected one of {LEVELS}")
@@ -280,7 +281,7 @@ def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_ca
             continue
         if behavior == "takeover":
             rows += _takeover(real, cid, artist, titles, streams_per_campaign, window, rng, taken,
-                              share_quantile)
+                              TAKEOVER_SHARE_QUANTILE)
             continue
         # A crude campaign fires all bots at one moment, so it starts late enough to fit.
         campaign_start = window[0] + pd.Timedelta(seconds=rng.uniform(0, span * 0.5))

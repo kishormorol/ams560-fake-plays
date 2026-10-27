@@ -119,7 +119,7 @@ def test_lighter_subtle_bots_keep_dilution(real):
     assert new_fake["user_id"].nunique() < old_fake["user_id"].nunique()
     assert len(new_fake) < 0.7 * len(old_fake)  # far fewer cover plays
     default = inject(real, "subtle", n_campaigns=2, streams_per_campaign=200, seed=0)
-    assert default["is_injected"].sum() < 0.8 * len(old_fake)  # the default is lighter too
+    assert default.equals(old)  # the default is still the original injector
     with pytest.raises(ValueError):
         inject(real, "subtle", n_campaigns=1, streams_per_campaign=50, replay_fraction=0)
 
