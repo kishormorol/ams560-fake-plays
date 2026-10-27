@@ -44,7 +44,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
 from sklearn.model_selection import GroupKFold, cross_val_predict
 from sklearn.preprocessing import StandardScaler
 
-from .inject import inject
+from .inject import REPLAY_FRACTION, SHARE_QUANTILE, inject
 
 SPLIT_AT = "2008-10-01"
 SESSION_GAP = 30 * 60  # seconds; a longer pause starts a new session
@@ -66,18 +66,19 @@ TEXT_VARIANTS = {"textual": ("ngram", "combined"),
                  "textual_bert": ("bert", "combined_bert")}
 
 
-def inject_monthly(real, level, n_campaigns=10, streams_per_campaign=2500, seed=0):
+def inject_monthly(real, level, n_campaigns=10, streams_per_campaign=2500, seed=0, **kwargs):
     """``inject`` run separately on each calendar month, so every month has its own campaigns.
 
     The default 2,500 campaign plays per campaign per month keeps a two-month slice at D1's
     total of 10 x 5,000. Bot, campaign and fake-catalog ids get the month in them, since the
-    injector would otherwise reuse the same ids in every month.
+    injector would otherwise reuse the same ids in every month. ``kwargs`` go to ``inject``
+    (``share_quantile``, ``replay_fraction``). Hijacked real accounts (``takeover``) keep their ids.
     """
     month = real["ts"].dt.strftime("%Y-%m")
     parts = []
     for k, m in enumerate(sorted(month.unique())):
         part = inject(real[month == m], level, n_campaigns, streams_per_campaign, seed=seed + k,
-                      title_part=k)
+                      title_part=k, **kwargs)
         fake, camp = part["is_injected"].to_numpy(bool), part["campaign_track"].to_numpy(bool)
         part.loc[fake, "user_id"] = part.loc[fake, "user_id"].str.replace("bot_", f"bot_{m}_", n=1)
         part.loc[fake, "campaign_id"] = f"{m}_" + part.loc[fake, "campaign_id"]
@@ -366,6 +367,10 @@ def main(argv=None):
     p.add_argument("--seeds", type=int, default=1, help="injection + user-split seeds to run")
     p.add_argument("--split-at", default=SPLIT_AT)
     p.add_argument("--bert", action="store_true", help="add the DistilBERT textual variant")
+    p.add_argument("--share-quantile", type=float, default=SHARE_QUANTILE,
+                   help="mimic bots' campaign share quantile (0 with --replay-fraction 1: pre-2026-10-27)")
+    p.add_argument("--replay-fraction", type=float, default=REPLAY_FRACTION)
+    p.add_argument("--csv", help="also write the per-seed table here")
     args = p.parse_args(argv)
     real = pd.read_parquet(args.real)
     pd.set_option("display.width", 200)
@@ -373,7 +378,8 @@ def main(argv=None):
     for level in args.levels:
         for seed in range(args.seeds):
             t0 = time.time()
-            labeled = inject_monthly(real, level, seed=seed)
+            labeled = inject_monthly(real, level, seed=seed, share_quantile=args.share_quantile,
+                                     replay_fraction=args.replay_fraction)
             test = _score(labeled, seed, args.split_at, bert=args.bert)
             table = _table(test).assign(level=level, seed=seed)
             tables.append(table)
@@ -382,6 +388,8 @@ def main(argv=None):
                   f" bots), {time.time() - t0:.0f}s")
             print(table.drop(columns=["level", "seed"]).round(3).to_string(index=False))
             print(overlap(test).to_string())
+    if args.csv:
+        pd.concat(tables).to_csv(args.csv, index=False)
     if args.seeds > 1:
         cols = ["average_precision", "roc_auc", "recall_at_1pct_fpr", "dollar_recall_at_1pct_fpr"]
         print("\n== mean over seeds")

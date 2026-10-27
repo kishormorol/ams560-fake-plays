@@ -10,15 +10,22 @@ Three subtlety levels vary the behavioral and the textual signal together:
 - ``subtle`` — each bot replays a real user's own listening from the slice, shifted by whole
   weeks, with a share of its plays switched to campaign tracks. That share is drawn from how much
   real users favor their top artist, so volume, timing, diversity and concentration all look like a
-  real account. Titles come from a word-level Markov chain trained on real titles.
+  real account. Titles come from a word-level Markov chain trained on real titles. By default
+  that share comes from the top decile of real users (``SHARE_QUANTILE``), so a campaign needs
+  fewer bots and fewer cover plays for the same dilution; ``REPLAY_FRACTION`` can also thin the
+  replayed plays (see ``_mimic_bots``).
 - ``mixed``  — the complementarity test: campaigns alternate between ``subtle`` behavior with
   ``crude`` titles and ``medium`` behavior with ``subtle`` titles (see ``MIXED``), so each
   signal alone can catch only half of them.
 - ``llm``    — ``subtle`` behavior with titles from a pool an LLM wrote (``resources/llm_titles.txt``),
   so the text is the only thing that could give the bots away.
+- ``takeover`` — account takeover: no new accounts. Each campaign hijacks real users from the
+  slice and streams its tracks from their accounts, while the owner is idle, at the owner's own
+  rhythm (see ``_takeover``). Titles as in ``subtle``.
 
 Every injected row carries ``is_injected=True``, its ``campaign_id`` and ``level``; real rows
-carry ``is_injected=False``. Bot and campaign ids never collide with real ids.
+carry ``is_injected=False``. Bot and campaign ids never collide with real ids, except under
+``takeover``, where the injected plays carry the hijacked real account's ``user_id``.
 """
 
 from functools import lru_cache
@@ -27,7 +34,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-LEVELS = ("crude", "medium", "subtle", "mixed", "llm")
+LEVELS = ("crude", "medium", "subtle", "mixed", "llm", "takeover")
 
 # Behavior per level: bots per campaign and the share of their plays that are campaign tracks.
 # These are design choices for the subtlety sweep, not measurements. ``subtle`` takes both from
@@ -41,6 +48,15 @@ PROFILES = {
 MIXED = (("subtle", "crude"), ("medium", "subtle"))
 LLM_TITLES = Path(__file__).parent / "resources" / "llm_titles.txt"
 MIN_TEMPLATE_PLAYS = 20  # real users with fewer plays in the slice are not copied
+# Mimic bots (``subtle``, ``llm``, half of ``mixed``) and hijacked accounts draw their campaign
+# share from real users' top-artist shares at or above this quantile. 0 draws from every real user
+# and, with REPLAY_FRACTION = 1, reproduces the injector before 2026-10-27, where a subtle bot
+# replayed a real user's full volume and injected plays were 25% of the Sep-Oct 2008 slice.
+SHARE_QUANTILE = 0.9
+# Share of a template user's non-campaign plays a mimic bot replays (1 = all of them). Below 1 a
+# bot is lighter but more concentrated than the user it copies, so the default keeps 1.
+REPLAY_FRACTION = 1.0
+TAKEOVER_IDLE = 30 * 60  # seconds: a hijacker streams only this far from the owner's own plays
 
 _TEMPLATE_WORDS = ["Lofi", "Chill", "Sleep", "Study", "Relaxing", "Ambient", "Focus", "Rain"]
 _TEMPLATE_NOUNS = ["Beats", "Vibes", "Sounds", "Music", "Waves", "Mix"]
@@ -124,13 +140,33 @@ def _bot_frame(user_id, cid, ts, is_campaign, artist, titles, cover, rng):
     })
 
 
-def _mimic_bots(real, cid, artist, titles, target, window, rng):
-    """Bots copied from real users until the campaign has ``target`` plays of its own tracks."""
+def _share_pool(real, share_quantile):
+    """Real users' top-artist shares (plays of their favorite artist / all their plays), keeping
+    those at or above the ``share_quantile`` quantile."""
+    plays = real.groupby("user_id").size()
+    top_share = (real.groupby(["user_id", "artist"]).size().groupby(level=0).max() / plays).to_numpy()
+    if share_quantile <= 0:
+        return top_share
+    return top_share[top_share >= np.quantile(top_share, share_quantile)]
+
+
+def _mimic_bots(real, cid, artist, titles, target, window, rng, share_quantile=0.0,
+                replay_fraction=1.0):
+    """Bots copied from real users until the campaign has ``target`` plays of its own tracks.
+
+    Each bot takes one real user's plays, shifted by whole weeks, and switches a share of them to
+    campaign tracks. The share is drawn from ``_share_pool(real, share_quantile)``. Of the
+    template's other plays, the bot replays each with probability ``replay_fraction``: lower
+    values give lighter bots and fewer cover plays per campaign play. ``share_quantile=0`` and
+    ``replay_fraction=1`` give the original full-volume copy, draw for draw.
+    """
+    if not 0 < replay_fraction <= 1:
+        raise ValueError(f"replay_fraction must be in (0, 1], got {replay_fraction}")
     plays = real.groupby("user_id").size()
     templates = plays[plays >= MIN_TEMPLATE_PLAYS].index.to_numpy()
     if len(templates) == 0:
         raise ValueError(f"no real user has {MIN_TEMPLATE_PLAYS}+ plays to copy")
-    top_share = (real.groupby(["user_id", "artist"]).size().groupby(level=0).max() / plays).to_numpy()
+    shares = _share_pool(real, share_quantile)
     by_user = {u: g for u, g in real.groupby("user_id")}
     start, span = window[0], window[1] - window[0]
     weeks = max(int(span / pd.Timedelta(weeks=1)), 1)
@@ -140,7 +176,10 @@ def _mimic_bots(real, cid, artist, titles, target, window, rng):
         g = by_user[templates[rng.integers(len(templates))]]
         shift = pd.Timedelta(weeks=int(rng.integers(0, weeks)))
         ts = pd.DatetimeIndex(start + (g["ts"] - start + shift) % span)  # wrap past the window end
-        is_campaign = rng.random(len(g)) < rng.choice(top_share)
+        is_campaign = rng.random(len(g)) < rng.choice(shares)
+        if replay_fraction < 1:  # no extra draws at 1, so the original injector is reproduced
+            keep = is_campaign | (rng.random(len(g)) < replay_fraction)
+            ts, is_campaign, g = ts[keep], is_campaign[keep], g[keep]
         excess = made + is_campaign.sum() - target
         if excess > 0:  # stop the last bot once the campaign has its plays
             cut = np.flatnonzero(is_campaign)[-excess]
@@ -151,14 +190,70 @@ def _mimic_bots(real, cid, artist, titles, target, window, rng):
     return rows
 
 
+def _takeover(real, cid, artist, titles, target, window, rng, taken, share_quantile=0.0):
+    """Hijack real accounts until the campaign has ``target`` plays of its own tracks.
+
+    For each hijacked account, the hijacker overlays the owner's own play times shifted by a
+    whole number of weeks (at least one, wrapping past the window end), keeps only the times at least ``TAKEOVER_IDLE`` away
+    from any of the owner's plays (it streams while the owner is idle, so the account never plays
+    two things at once), and plays campaign tracks at a contiguous run of those times. The run is
+    sized so the campaign becomes a share ``s`` of the account's plays, with ``s`` drawn from
+    ``_share_pool(real, share_quantile)``: the campaign artist becomes the account's favorite
+    about as strongly as a real listener's favorite. There are no cover plays; the owner's own
+    plays play that part. ``taken`` holds accounts hijacked by earlier campaigns; each account is
+    hijacked at most once.
+    """
+    plays = real.groupby("user_id").size()
+    candidates = np.array(sorted(set(plays[plays >= MIN_TEMPLATE_PLAYS].index) - taken), dtype=object)
+    shares = _share_pool(real, share_quantile)
+    start, span = window[0], window[1] - window[0]
+    # Shift by whole weeks so the hijacker keeps the owner's weekday rhythm; a window shorter
+    # than two weeks (tests) falls back to whole days.
+    unit = pd.Timedelta(weeks=1) if span >= pd.Timedelta(weeks=2) else pd.Timedelta(days=1)
+    steps = int(span / unit)
+    if steps < 2:
+        raise ValueError("takeover needs a window of at least two days")
+    by_user = real.groupby("user_id")["ts"]
+    cover = pd.DataFrame(columns=["artist_id", "artist", "track_id", "track"])
+
+    rows, made = [], 0
+    for user in candidates[rng.permutation(len(candidates))]:
+        if made >= target:
+            break
+        own = pd.DatetimeIndex(by_user.get_group(user)).sort_values()
+        shift = unit * int(rng.integers(1, steps))
+        shifted = pd.DatetimeIndex(start + (own - start + shift) % span).sort_values()
+        pos = np.searchsorted(own.asi8, shifted.asi8)
+        gap = np.full(len(shifted), np.inf)
+        after, before = pos < len(own), pos > 0
+        gap[after] = (own[pos[after]] - shifted[after]).total_seconds()
+        gap[before] = np.minimum(gap[before], (shifted[before] - own[pos[before] - 1]).total_seconds())
+        free = shifted[gap >= TAKEOVER_IDLE]
+        s = rng.choice(shares)
+        n = min(int(round(s / (1 - s) * len(own))) if s < 1 else len(free), len(free), target - made)
+        if n == 0:
+            continue
+        first = int(rng.integers(len(free) - n + 1))
+        blank = cover.reindex(range(n))
+        rows.append(_bot_frame(user, cid, free[first:first + n], np.ones(n, bool), artist, titles,
+                               blank, rng))
+        taken.add(user)
+        made += n
+    if made < target:
+        raise ValueError(f"campaign {cid}: ran out of real accounts to hijack ({made} of {target} plays)")
+    return rows
+
+
 def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_campaign=8, seed=0,
-           title_part=None):
+           title_part=None, share_quantile=SHARE_QUANTILE, replay_fraction=REPLAY_FRACTION):
     """Return ``real`` plus injected campaigns at one subtlety level, labeled and time-sorted.
 
     ``streams_per_campaign`` is the target number of plays of the campaign's own tracks; the
     cover plays of real tracks come on top of it. For ``crude`` and ``medium``, plays that would
     fall outside the slice's window are dropped, so a campaign can land a little under target.
     ``title_part`` is passed to ``generate_titles`` (only the ``llm`` titles use it).
+    ``share_quantile`` and ``replay_fraction`` set how heavy mimic bots are (see ``_mimic_bots``);
+    ``share_quantile`` also sets how much a ``takeover`` campaign takes of each hijacked account.
     """
     if level not in LEVELS:
         raise ValueError(f"unknown level {level!r}; expected one of {LEVELS}")
@@ -172,14 +267,20 @@ def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_ca
     cover_p = (popularity / popularity.sum()).to_numpy()
     span = (window[1] - window[0]).total_seconds()
 
-    rows = []
+    rows, taken = [], set()
     for c in range(n_campaigns):
         cid = f"{level}_{c:02d}"
-        behavior, style = {"mixed": MIXED[c % 2], "llm": ("subtle", "llm")}.get(level, (level, level))
+        behavior, style = {"mixed": MIXED[c % 2], "llm": ("subtle", "llm"),
+                           "takeover": ("takeover", "subtle")}.get(level, (level, level))
         artist = generate_titles(style, 1, real_titles, rng, title_part)[0]
         titles = generate_titles(style, tracks_per_campaign, real_titles, rng, title_part)
         if behavior == "subtle":
-            rows += _mimic_bots(real, cid, artist, titles, streams_per_campaign, window, rng)
+            rows += _mimic_bots(real, cid, artist, titles, streams_per_campaign, window, rng,
+                                share_quantile, replay_fraction)
+            continue
+        if behavior == "takeover":
+            rows += _takeover(real, cid, artist, titles, streams_per_campaign, window, rng, taken,
+                              share_quantile)
             continue
         # A crude campaign fires all bots at one moment, so it starts late enough to fit.
         campaign_start = window[0] + pd.Timedelta(seconds=rng.uniform(0, span * 0.5))
