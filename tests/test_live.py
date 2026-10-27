@@ -1,10 +1,13 @@
+import functools
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from fakeplays.detector import inject_monthly
-from fakeplays.live import (ci95, experiment, fit, make_scorers, recall_under_load,
-                            threshold_at_fpr)
+from fakeplays.live import (ci95, experiment, fit, load_scorers, make_scorers, pareto,
+                            recall_under_load, save_scorers, threshold_at_fpr)
+from fakeplays.serving import ProcessScorerPool
 
 
 @pytest.fixture(scope="module")
@@ -46,3 +49,43 @@ def test_experiment_rows(served):
     runs = experiment(test, requests, cheap, full, loads=(0.5,), repeats=2, duration_s=0.3)
     assert len(runs) == 4 and set(runs["policy"]) == {"static", "backpressure"}
     assert runs["recall"].between(0, 1).all() and (runs.loc[runs["policy"] == "static", "full_share"] == 1).all()
+    assert {"recall_100ms", "stream_recall_5000ms", "backend"} <= set(runs.columns)
+
+
+def test_deadline_recall_counts_only_answers_in_time():
+    test = pd.DataFrame({"label": [True, True, True, False], "fake_streams": [10, 30, 60, 0],
+                         "p_behavioral": [0.9, 0.9, 0.9, 0.1], "p_combined": [0.9, 0.9, 0.9, 0.1]})
+    lat = np.array([50.0, 700.0, np.nan, 10.0])  # the third request was dropped
+    out = recall_under_load(test, np.ones(4, bool), 0.5, 0.5, latency_ms=lat, deadlines=(100, 1000))
+    assert out["recall"] == 1.0
+    assert out["recall_100ms"] == pytest.approx(1 / 3) and out["recall_1000ms"] == pytest.approx(2 / 3)
+    assert out["stream_recall_100ms"] == pytest.approx(0.1)
+    assert out["stream_recall_1000ms"] == pytest.approx(0.4)
+    assert "recall_100ms" not in recall_under_load(test, np.ones(4, bool), 0.5, 0.5)
+
+
+def test_pareto_marks_undominated_settings():
+    runs = pd.DataFrame({"load": 1.5, "backend": ["thread", "thread", "thread", "process"],
+                         "policy": ["static", "backpressure", "backpressure", "static"],
+                         "high_ms": [50.0, 10.0, 50.0, 50.0],
+                         "p99_ms": [9000.0, 300.0, 400.0, 200.0], "recall": [0.96, 0.6, 0.55, 0.9]})
+    front = pareto(runs).set_index(["backend", "policy", "high_ms"])["pareto"].to_dict()
+    assert front == {("thread", "static", 50.0): True, ("thread", "backpressure", 10.0): False,
+                     ("thread", "backpressure", 50.0): False, ("process", "static", 50.0): True}
+
+
+def test_process_pool_reproduces_offline_scores(served, tmp_path):
+    test, models, requests = served
+    path = tmp_path / "scorers.pkl"
+    save_scorers(path, models, requests)
+    with ProcessScorerPool(functools.partial(load_scorers, str(path)), workers=1) as pool:
+        assert pool.n_requests == len(requests)
+        for i in range(0, len(test), max(1, len(test) // 5)):
+            assert pool.call(0, i, False) == pytest.approx(test.loc[i, "p_behavioral"])
+            assert pool.call(0, i, True) == pytest.approx(test.loc[i, "p_combined"])
+        cheap, full = make_scorers(models)
+        runs = experiment(test, requests, cheap, full, loads=(0.5,), repeats=1, duration_s=0.3,
+                          pool=pool, base_rps=20.0, deadlines=(100, 5000))
+    assert set(runs["backend"]) == {"process"} and (runs["base_rps"] == 20.0).all()
+    assert (runs["recall_100ms"] <= runs["recall_5000ms"]).all()
+    assert (runs["recall_5000ms"] <= runs["recall"]).all()
