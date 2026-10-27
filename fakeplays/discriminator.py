@@ -46,12 +46,19 @@ def recall_at_fpr(y, score, fpr_target):
     return float(tpr[fpr <= fpr_target].max())
 
 
-def discriminate(labeled, seed=0, test_size=0.3):
-    """Train on some users, test on the rest; return the held-out separability scores."""
+def discriminate(labeled, seed=0, test_size=0.3, columns=None, X=None):
+    """Train on some users, test on the rest; return the held-out separability scores.
+
+    ``columns`` limits the classifier to a subset of ``FEATURES`` (one feature alone measures how
+    much that feature leaks); the user split does not depend on it. ``X`` reuses features already
+    computed with ``features(labeled)``.
+    """
     y = labeled["is_injected"].to_numpy()
     if y.all() or not y.any():
         raise ValueError("need both real and injected plays")
-    X = features(labeled)
+    X = features(labeled) if X is None else X
+    if columns is not None:
+        X = X[list(columns)]
     split = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
     train, test = next(split.split(X, y, groups=labeled["user_id"]))
     if not (y[test].any() and (~y[test]).any()):

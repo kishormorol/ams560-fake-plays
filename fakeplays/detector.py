@@ -72,7 +72,7 @@ def inject_monthly(real, level, n_campaigns=10, streams_per_campaign=2500, seed=
     The default 2,500 campaign plays per campaign per month keeps a two-month slice at D1's
     total of 10 x 5,000. Bot, campaign and fake-catalog ids get the month in them, since the
     injector would otherwise reuse the same ids in every month. ``kwargs`` go to ``inject``
-    (``share_quantile``, ``replay_fraction``). Hijacked real accounts (``takeover``) keep their ids.
+    (``share_quantile``, ``replay_fraction``, ``spread_tracks``). Hijacked real accounts (``takeover``) keep their ids.
     """
     month = real["ts"].dt.strftime("%Y-%m")
     parts = []
@@ -370,6 +370,8 @@ def main(argv=None):
     p.add_argument("--share-quantile", type=float, default=SHARE_QUANTILE,
                    help="mimic bots' campaign share quantile (0 with --replay-fraction 1: pre-2026-10-27)")
     p.add_argument("--replay-fraction", type=float, default=REPLAY_FRACTION)
+    p.add_argument("--spread-tracks", action="store_true",
+                   help="spread each campaign over tracks with real per-track play counts (inject.spread_tracks)")
     p.add_argument("--csv", help="also write the per-seed table here")
     args = p.parse_args(argv)
     real = pd.read_parquet(args.real)
@@ -379,7 +381,8 @@ def main(argv=None):
         for seed in range(args.seeds):
             t0 = time.time()
             labeled = inject_monthly(real, level, seed=seed, share_quantile=args.share_quantile,
-                                     replay_fraction=args.replay_fraction)
+                                     replay_fraction=args.replay_fraction,
+                                     spread_tracks=args.spread_tracks)
             test = _score(labeled, seed, args.split_at, bert=args.bert)
             table = _table(test).assign(level=level, seed=seed)
             tables.append(table)

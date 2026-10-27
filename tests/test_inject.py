@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 import pytest
 
 from fakeplays.inject import LEVELS, generate_titles, inject
@@ -158,3 +159,103 @@ def test_takeover_hijacks_real_accounts_while_idle(real):
 def test_takeover_runs_out_of_accounts(real):
     with pytest.raises(ValueError, match="ran out"):
         inject(real, "takeover", n_campaigns=5, streams_per_campaign=5000, seed=0)
+
+
+# --- spread_tracks: campaign tracks with real per-track play counts --------------------------
+
+def _track_counts(out):
+    camp = out[out["campaign_track"]]
+    return camp.groupby(["campaign_id", "artist", "track"]).size()
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_spread_tracks_keeps_dilution_and_real_count_range(real, level):
+    from fakeplays.dilution import dilution_report
+    from fakeplays.inject import real_track_counts
+    target = 150 if level == "takeover" else 300
+    out = inject(real, level, n_campaigns=3, streams_per_campaign=target, seed=0, spread_tracks=True)
+    assert len(out) - out["is_injected"].sum() == len(real)
+    report = dilution_report(out)
+    assert report["dilution_usd"].to_numpy() == pytest.approx(report["check_usd"].to_numpy())
+    if level in ("subtle", "llm", "takeover", "mixed"):  # mimic and hijacked campaigns hit the target
+        hit = report if level != "mixed" else report.iloc[0::2]
+        assert (hit["fake_streams"] == target).all()
+    counts = real_track_counts(real)
+    per_track = _track_counts(out)
+    assert per_track.min() >= 1 and per_track.max() <= counts.max()
+    camp = out[out["campaign_track"]]
+    # One name per track id and one track id per name: the counts are not merged or split.
+    assert (camp.groupby(["campaign_id", "track_id"])["track"].nunique() == 1).all()
+    assert (camp.groupby(["campaign_id", "track"])["track_id"].nunique() == 1).all()
+    assert camp["artist_id"].str.startswith("fake_artist_").all()
+
+
+def test_spread_tracks_changes_only_campaign_track_names(real):
+    from fakeplays.dilution import dilution_report
+    from fakeplays.inject import _spread_tracks, real_track_counts
+    base = inject(real, "medium", n_campaigns=2, streams_per_campaign=300, seed=0)
+    fake = base[base["is_injected"]]
+    camp = fake[fake["campaign_id"] == "medium_00"]
+    rng = np.random.default_rng(0)
+    spread = _spread_tracks(camp, "medium_00", "medium", real["track"].unique().tolist(),
+                            real_track_counts(real), rng)
+    changed = ["track_id", "track"]
+    keep = [c for c in camp.columns if c not in changed]
+    assert spread[keep].equals(camp[keep])
+    assert spread.loc[~camp["campaign_track"], changed].equals(camp.loc[~camp["campaign_track"], changed])
+    before = dilution_report(pd.concat([base[~base["is_injected"]], camp]))
+    after = dilution_report(pd.concat([base[~base["is_injected"]], spread]))
+    assert after["dilution_usd"].to_numpy() == pytest.approx(before["dilution_usd"].to_numpy())
+    sizes = spread[spread["campaign_track"]].groupby("track").size()
+    assert sizes.sum() == camp["campaign_track"].sum() and sizes.max() <= real_track_counts(real).max()
+
+
+def test_spread_tracks_follows_the_count_distribution(real):
+    # A big campaign over a heavy-tailed count distribution: the per-track counts it gets should
+    # match the distribution's quantiles, and a campaign play's count the play-weighted one.
+    from fakeplays.inject import _spread_tracks
+    rng = np.random.default_rng(0)
+    counts = np.minimum(rng.zipf(2.0, 20_000), 2_000)
+    n = 40_000
+    camp = pd.DataFrame({"user_id": [f"bot_x_{k % 30:03d}" for k in range(n)],
+                         "ts": pd.Timestamp("2008-01-01", tz="UTC") + pd.to_timedelta(np.arange(n), unit="min"),
+                         "artist_id": "fake_artist_x", "artist": "X", "track_id": "t", "track": "t",
+                         "campaign_id": "x", "campaign_track": True})
+    out = _spread_tracks(camp, "x", "crude", [], counts,
+                         np.random.default_rng(1))
+    per_track = out.groupby("track").size().to_numpy()
+    assert per_track.sum() == n and per_track.max() <= counts.max()
+    for q in (0.5, 0.75, 0.9):
+        assert abs(np.quantile(per_track, q) - np.quantile(counts, q)) <= 1
+    # Each track's plays sit with one or two bots, as a niche real track's do.
+    listeners = out.groupby("track")["user_id"].nunique()
+    assert (listeners[per_track < 50] <= 2).all()
+
+
+def test_spread_tracks_is_deterministic_and_off_by_default(real):
+    for level in ("crude", "subtle", "takeover"):
+        a = inject(real, level, n_campaigns=2, streams_per_campaign=150, seed=5, spread_tracks=True)
+        b = inject(real, level, n_campaigns=2, streams_per_campaign=150, seed=5, spread_tracks=True)
+        c = inject(real, level, n_campaigns=2, streams_per_campaign=150, seed=6, spread_tracks=True)
+        assert a.equals(b)
+        assert not a.equals(c)
+        default = inject(real, level, n_campaigns=2, streams_per_campaign=150, seed=5)
+        assert default.equals(inject(real, level, n_campaigns=2, streams_per_campaign=150, seed=5,
+                                     spread_tracks=False))
+        assert (_track_counts(default).groupby(level=0).size() <= 8).all()  # the original 8 tracks
+
+
+def test_unique_titles_and_llm_version_tags(real):
+    from fakeplays.inject import VERSION_TAGS, _llm_pool, unique_titles
+    rng = np.random.default_rng(0)
+    words = real["track"].unique().tolist()
+    for style in ("crude", "medium", "subtle"):
+        t = unique_titles(style, 40, words, rng)
+        assert len(t) == len(set(t)) == 40
+    half = _llm_pool()[0::2]
+    t = unique_titles("llm", 1000, [], rng, part=0)
+    assert len(set(t)) == 1000 and set(t[:len(half)]) == set(half)
+    tags = {x[x.rindex("(") + 1:-1] for x in t[len(half):]}
+    assert tags <= set(VERSION_TAGS)
+    with pytest.raises(ValueError):
+        unique_titles("llm", len(half) * (len(VERSION_TAGS) + 1) + 1, [], rng, part=0)
