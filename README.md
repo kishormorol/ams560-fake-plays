@@ -353,6 +353,46 @@ Pairs: 2006-04/05, 2006-10/11, 2007-04/05, 2007-10/11, 2008-04/05, 2009-01/02. T
 result holds across the file. Single seeds vary more: combined recall at 1% FPR fell to 0.404 once
 (2006-10, seed 1), so one seed per pair is not enough.
 
+## D4 on a quiet machine; month pairs with default bots (2026-10-27)
+
+**D4 rerun alone on the machine** (same command as above with `--out out/live_quiet`; log
+`out/live_quiet.log`). The earlier D4 rerun shared the machine with another long job, so these
+numbers supersede it. Capacity: thread pool 43 rps, process pool 132 rps (3.1×). Mixed level, seed 0,
+5 runs of 5 s per cell, mean ± 95% CI; recall within 1 s counts a bot only if it is flagged and answered
+within 1 s of its intended send time:
+
+| Backend | Load | Policy | p99 (ms) | Full-scorer share | Bot recall | Recall within 1 s |
+|---|---|---|---|---|---|---|
+| thread | 1.5× | static | 2,358 ± 956 | 1.00 | 0.959 | 0.539 ± 0.108 |
+| thread | 1.5× | backpressure | 197 ± 23 | 0.61 | 0.794 | 0.794 ± 0.043 |
+| thread | 3× | static | 10,704 ± 1,586 | 1.00 | 0.956 | 0.112 ± 0.022 |
+| thread | 3× | backpressure | 218 ± 17 | 0.27 | 0.650 | 0.650 ± 0.032 |
+| thread | 6× | static | 24,660 ± 1,028 | 1.00 | 0.962 | 0.043 ± 0.003 |
+| thread | 6× | backpressure | 188 ± 30 | 0.12 | 0.604 | 0.604 ± 0.023 |
+| process | 1.5× | static | 118 ± 8 | 1.00 | 0.959 | 0.959 ± 0.006 |
+| process | 3× | static | 763 ± 432 | 1.00 | 0.956 | 0.950 ± 0.010 |
+| process | 3× | backpressure | 157 ± 23 | 0.80 | 0.885 | 0.885 ± 0.034 |
+| process | 6× | static | 6,933 ± 871 | 1.00 | 0.962 | 0.152 ± 0.027 |
+| process | 6× | backpressure | 135 ± 13 | 0.37 | 0.708 | 0.708 ± 0.040 |
+
+Static serving keeps recall 0.96 only because every request is eventually scored. Within 1 s, the
+thread pool keeps 0.54 at 1.5× and 0.04 at 6×; backpressure keeps 0.79 and 0.60. The process pool
+serves the full detector at every request up to 2× load. Every Pareto-optimal setting (p99 against
+recall within 1 s, `out/live_quiet/pareto.csv`) is a process-pool one; on threads the trigger moves
+recall by at most about 0.18 at 1.5× and 0.02 at 3× and 6×.
+
+**Month pairs with the default injector** (`python -m fakeplays.pairs --out out/pairs_default`, log
+`out/pairs_default.log`; same 6 pairs, mixed, 3 seeds). Mean, min and max of the per-pair means:
+
+| Scorer | AP mean (range) | Recall at 1% FPR mean (range) | Stream recall mean (range) |
+|---|---|---|---|
+| behavioral | 0.854 (0.817–0.872) | 0.590 (0.549–0.659) | 0.566 (0.496–0.675) |
+| textual | 0.544 (0.525–0.575) | 0.405 (0.371–0.435) | 0.483 (0.447–0.518) |
+| combined | 0.977 (0.968–0.988) | 0.907 (0.869–0.947) | 0.948 (0.903–0.980) |
+
+This reproduces the Sep–Oct 2008 complementarity result across 2006–2009 (dev slice: behavioral
+0.838 / 0.544, combined 0.974 / 0.916). All 18 single runs gave combined recall 0.81 or higher.
+
 ## Not in D1 yet
 
 - D3–D4 at full scale and with lighter bots.
