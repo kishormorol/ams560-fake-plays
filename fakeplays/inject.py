@@ -23,6 +23,12 @@ Three subtlety levels vary the behavioral and the textual signal together:
   slice and streams its tracks from their accounts, while the owner is idle, at the owner's own
   rhythm (see ``_takeover``). Titles as in ``subtle``.
 
+``spread_tracks=True`` (off by default) removes a leak all levels share: with 8 tracks and 5,000
+plays, a campaign's tracks are far more played than almost any real track. With it on, a campaign
+spreads the same plays over as many tracks as it takes for per-track play counts to follow the real
+slice's track-popularity distribution (see ``_spread_tracks``). Campaign plays, and so dilution,
+are unchanged.
+
 Every injected row carries ``is_injected=True``, its ``campaign_id`` and ``level``; real rows
 carry ``is_injected=False``. Bot and campaign ids never collide with real ids, except under
 ``takeover``, where the injected plays carry the hijacked real account's ``user_id``.
@@ -58,6 +64,12 @@ SHARE_QUANTILE = 0.0
 REPLAY_FRACTION = 1.0
 TAKEOVER_SHARE_QUANTILE = 0.9  # a hijacked account's campaign share comes from the top decile
 TAKEOVER_IDLE = 30 * 60  # seconds: a hijacker streams only this far from the owner's own plays
+
+# ``spread_tracks`` needs about 1,400 titles per campaign; the LLM pool has 299. Past the plain
+# titles it reuses each with a version tag, the most common parenthesized suffixes in real
+# Last.fm-1K titles (Sep-Oct 2008 slice), so every (artist, track) pair stays distinct.
+VERSION_TAGS = ("Live", "Radio Edit", "Remix", "Original Mix", "Demo", "Instrumental", "Acoustic",
+                "Bonus Track", "Edit", "Album Version", "Reprise", "Single Version")
 
 _TEMPLATE_WORDS = ["Lofi", "Chill", "Sleep", "Study", "Relaxing", "Ambient", "Focus", "Rain"]
 _TEMPLATE_NOUNS = ["Beats", "Vibes", "Sounds", "Music", "Waves", "Mix"]
@@ -109,6 +121,80 @@ def generate_titles(level, n, real_titles, rng, part=None):
             raise ValueError(f"asked for {n} LLM titles; the pool has {len(pool)}")
         return [pool[k] for k in rng.choice(len(pool), n, replace=False)]
     raise ValueError(f"unknown level {level!r}; expected one of {LEVELS}")
+
+
+def unique_titles(style, n, real_titles, rng, part=None):
+    """``n`` distinct titles in ``style``, for ``spread_tracks`` (which needs many per campaign).
+
+    Titles are drawn with ``generate_titles`` and duplicates are redrawn, so two campaign tracks
+    never share a name (the discriminator counts plays per (artist, track) name). ``llm`` uses every
+    pool title once, in random order, then each again with a tag from ``VERSION_TAGS``.
+    """
+    if style == "llm":
+        pool = _llm_pool() if part is None else _llm_pool()[part % 2::2]
+        base = [pool[k] for k in rng.permutation(len(pool))]
+        out = list(base)
+        for tag in VERSION_TAGS:
+            if len(out) >= n:
+                break
+            out += [f"{t} ({tag})" for t in base]
+        if len(out) < n:
+            raise ValueError(f"asked for {n} distinct LLM titles; the pool gives {len(out)}")
+        return out[:n]
+    out, seen = [], set()
+    for _ in range(100):
+        for t in generate_titles(style, n - len(out), real_titles, rng, part):
+            if t not in seen:
+                seen.add(t)
+                out.append(t)
+        if len(out) == n:
+            return out
+    raise ValueError(f"could not draw {n} distinct {style} titles")
+
+
+def real_track_counts(real):
+    """Plays per real track in the slice, a track being an (artist, track) name pair as the
+    discriminator and the detector count them."""
+    return real.groupby(["artist", "track"]).size().to_numpy()
+
+
+def _spread_tracks(camp, cid, style, real_titles, counts, rng, title_part=None):
+    """Reassign a campaign's own plays to tracks whose play counts are drawn from ``counts``.
+
+    Track sizes are drawn i.i.d. from the real per-track counts until they cover the campaign's
+    plays; the last is cut to fit, so it stays between 1 and the real maximum. Drawing per track
+    (not per play) makes a campaign play's track count follow the same play-weighted distribution
+    as a real play's. Plays are dealt to tracks bot by bot (each bot's campaign plays, in time
+    order, take the next tracks in a shuffled list) and then shuffled within the bot, so a track's
+    plays come from one or two accounts, as a niche real track's do, not from the whole campaign.
+    Only ``track_id`` and ``track`` change; rows, times and artists stay as they were.
+    """
+    is_c = camp["campaign_track"].to_numpy(bool)
+    n = int(is_c.sum())
+    if n == 0:
+        return camp
+    sizes = np.empty(0, dtype=np.int64)
+    while sizes.sum() < n:
+        sizes = np.r_[sizes, rng.choice(counts, size=int(2 * (n - sizes.sum()) / counts.mean()) + 16)]
+    k = int(np.searchsorted(np.cumsum(sizes), n)) + 1
+    sizes = sizes[:k]
+    sizes[-1] -= sizes.sum() - n
+    titles = unique_titles(style, k, real_titles, rng, title_part)
+    track = np.repeat(rng.permutation(k), sizes)
+
+    idx = np.flatnonzero(is_c)
+    order = np.lexsort((camp["ts"].to_numpy()[idx], camp["user_id"].to_numpy()[idx]))
+    idx = idx[order]
+    users = camp["user_id"].to_numpy()[idx]
+    bounds = np.flatnonzero(np.r_[True, users[1:] != users[:-1], True])
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        track[a:b] = rng.permutation(track[a:b])
+
+    camp = camp.copy()
+    col_id, col_name = camp.columns.get_loc("track_id"), camp.columns.get_loc("track")
+    camp.iloc[idx, col_id] = [f"fake_track_{cid}_{j}" for j in track]
+    camp.iloc[idx, col_name] = [titles[j] for j in track]
+    return camp
 
 
 def _bot_timestamps(level, n_plays, window, campaign_start, rng):
@@ -246,7 +332,8 @@ def _takeover(real, cid, artist, titles, target, window, rng, taken, share_quant
 
 
 def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_campaign=8, seed=0,
-           title_part=None, share_quantile=SHARE_QUANTILE, replay_fraction=REPLAY_FRACTION):
+           title_part=None, share_quantile=SHARE_QUANTILE, replay_fraction=REPLAY_FRACTION,
+           spread_tracks=False):
     """Return ``real`` plus injected campaigns at one subtlety level, labeled and time-sorted.
 
     ``streams_per_campaign`` is the target number of plays of the campaign's own tracks; the
@@ -255,6 +342,10 @@ def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_ca
     ``title_part`` is passed to ``generate_titles`` (only the ``llm`` titles use it).
     ``share_quantile`` and ``replay_fraction`` set how heavy mimic bots are (see ``_mimic_bots``);
     A ``takeover`` campaign always draws its share from the top decile (``TAKEOVER_SHARE_QUANTILE``).
+    ``spread_tracks`` spreads each campaign's plays over many tracks whose play counts follow the
+    real slice's (see ``_spread_tracks``); ``tracks_per_campaign`` then only sets the titles drawn
+    before the bots, and the number of tracks follows from the counts. Off, the output is the
+    original injector's, draw for draw.
     """
     if level not in LEVELS:
         raise ValueError(f"unknown level {level!r}; expected one of {LEVELS}")
@@ -268,6 +359,7 @@ def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_ca
     cover_p = (popularity / popularity.sum()).to_numpy()
     span = (window[1] - window[0]).total_seconds()
 
+    counts = real_track_counts(real) if spread_tracks else None
     rows, taken = [], set()
     for c in range(n_campaigns):
         cid = f"{level}_{c:02d}"
@@ -276,22 +368,26 @@ def inject(real, level, n_campaigns=10, streams_per_campaign=5000, tracks_per_ca
         artist = generate_titles(style, 1, real_titles, rng, title_part)[0]
         titles = generate_titles(style, tracks_per_campaign, real_titles, rng, title_part)
         if behavior == "subtle":
-            rows += _mimic_bots(real, cid, artist, titles, streams_per_campaign, window, rng,
-                                share_quantile, replay_fraction)
-            continue
-        if behavior == "takeover":
-            rows += _takeover(real, cid, artist, titles, streams_per_campaign, window, rng, taken,
-                              TAKEOVER_SHARE_QUANTILE)
-            continue
-        # A crude campaign fires all bots at one moment, so it starts late enough to fit.
-        campaign_start = window[0] + pd.Timedelta(seconds=rng.uniform(0, span * 0.5))
-        profile = PROFILES[behavior]
-        per_bot = int(np.ceil(streams_per_campaign / profile["bots"] / profile["campaign_share"]))
-        for b in range(profile["bots"]):
-            ts = _bot_timestamps(behavior, per_bot, window, campaign_start, rng)
-            is_campaign = rng.random(len(ts)) < profile["campaign_share"]
-            cover = cover_pool.iloc[rng.choice(len(cover_pool), size=len(ts), p=cover_p)]
-            rows.append(_bot_frame(f"bot_{cid}_{b:03d}", cid, ts, is_campaign, artist, titles, cover, rng))
+            camp = _mimic_bots(real, cid, artist, titles, streams_per_campaign, window, rng,
+                               share_quantile, replay_fraction)
+        elif behavior == "takeover":
+            camp = _takeover(real, cid, artist, titles, streams_per_campaign, window, rng, taken,
+                             TAKEOVER_SHARE_QUANTILE)
+        else:
+            # A crude campaign fires all bots at one moment, so it starts late enough to fit.
+            campaign_start = window[0] + pd.Timedelta(seconds=rng.uniform(0, span * 0.5))
+            profile = PROFILES[behavior]
+            per_bot = int(np.ceil(streams_per_campaign / profile["bots"] / profile["campaign_share"]))
+            camp = []
+            for b in range(profile["bots"]):
+                ts = _bot_timestamps(behavior, per_bot, window, campaign_start, rng)
+                is_campaign = rng.random(len(ts)) < profile["campaign_share"]
+                cover = cover_pool.iloc[rng.choice(len(cover_pool), size=len(ts), p=cover_p)]
+                camp.append(_bot_frame(f"bot_{cid}_{b:03d}", cid, ts, is_campaign, artist, titles, cover, rng))
+        if spread_tracks:
+            camp = [_spread_tracks(pd.concat(camp, ignore_index=True), cid, style, real_titles,
+                                   counts, rng, title_part)]
+        rows += camp
 
     fake = pd.concat(rows, ignore_index=True)
     fake["is_injected"], fake["level"] = True, level

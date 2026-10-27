@@ -21,6 +21,10 @@ checks whether the injections are too easy to spot.
 | `fakeplays/live.py` | D4 with D2's fitted models: latency, recall under load, CIs, trigger sweep (`python -m fakeplays.live`) |
 | `fakeplays/serving.py` | D4 (reduced): open-loop load test of a threaded scorer pool with latency backpressure (`python -m fakeplays.serving`) |
 
+**Benchmark release:** [BENCHMARK.md](BENCHMARK.md) is the data card (levels, labels, dilution,
+splits, regeneration with the MD5 check, known leaks, license). `scripts/reproduce_d1.sh`
+regenerates the D1 tables from the raw file; see [the release section](#track-count-leak-fix-and-benchmark-release-2026-10-27).
+
 ## Data
 
 Last.fm-1K (Celma, 2010; 19,150,868 plays, 992 users, up to May 2009), non-commercial use. The
@@ -607,3 +611,79 @@ so backpressure loses little: 0.906 at 3× on threads. On takeover, recall is lo
 - D3–D4 at full scale (month pairs and the lighter/takeover variants are covered in Follow-ups).
 - DistilBERT serving with per-string score caching or GPU batching.
 - The full-scale D1 table (`fakeplays.full`) has not been re-run with lighter bots or `takeover`.
+
+## Track-count leak fix and benchmark release (2026-10-27)
+
+**The leak.** Every level put a campaign's 5,000 plays on 8 tracks, so campaign tracks were among
+the most played in the slice (takeover: median 625 plays per track; 1 of 300,531 real tracks has
+500+). `log_track_count` alone separated them.
+
+**The fix: `--spread-tracks`** (`inject(spread_tracks=True)`, on `fakeplays.run` and
+`fakeplays.detector`; off by default, and with it off the injector's output is identical to
+before). After a campaign's bots are generated, its own plays are reassigned to tracks whose sizes
+are drawn i.i.d. from the real slice's per-(artist, track) play counts until they cover the
+campaign; the last is cut to fit. Drawing per track makes a campaign play's track count follow the
+same play-weighted distribution as a real play's, the quantity a play-level feature sees. Drawing
+from the upper tail would need fewer tracks but leave campaign plays' counts heavier than real
+ones. On the dev slice a campaign gets about 1,400-1,600 tracks (real mean 3.5 plays per track), each
+with one or two listeners, since plays are dealt to tracks bot by bot. Campaign play counts, the
+fake artist and so dilution are unchanged. LLM titles run out at 299, so past the pool they repeat
+with real version tags ("Remix", "Live", ...; `inject.VERSION_TAGS`).
+
+**D1 with the fix** (dev slice, 10 campaigns of 5,000 plays, 3 user splits, mean; old → new;
+`scripts/reproduce_d1.sh`, outputs `out/reproduce_d1/{default,spread}/discriminator.csv`, table
+`out/reproduce_d1/d1_table.csv`, log `out/reproduce_d1/*.log`). The `default` rerun matches the
+tables above to the third decimal at every level.
+
+| Level | Base rate | Discriminator AP (range) | ROC-AUC | Recall at 1% FPR | `log_track_count` alone AP |
+|---|---|---|---|---|---|
+| crude | 0.045 → 0.045 | 1.000 → 1.000 (1.000–1.000) | 1.000 → 1.000 | 1.000 → 1.000 | 1.000 → 0.047 |
+| medium | 0.063 → 0.063 | 0.995 → 0.943 (0.845–1.000) | 1.000 → 0.998 | 1.000 → 1.000 | 0.749 → 0.068 |
+| subtle | 0.253 → 0.265 | 0.299 → 0.237 (0.217–0.253) | 0.553 → 0.458 | 0.035 → 0.004 | 0.444 → 0.294 |
+| mixed | 0.170 → 0.157 | 0.420 → 0.352 (0.347–0.361) | 0.630 → 0.623 | 0.248 → 0.177 | 0.442 → 0.199 |
+| llm | 0.275 → 0.250 | 0.310 → 0.206 (0.150–0.248) | 0.503 → 0.490 | 0.081 → 0.001 | 0.456 → 0.242 |
+| takeover | 0.045 → 0.045 | 1.000 → 0.821 (0.733–0.867) | 1.000 → 0.992 | 1.000 → 0.882 | 1.000 → 0.029 |
+
+Dilution per campaign is unchanged ($19.3–19.9). Base rates move a little on the mimic levels
+because the extra draws change which real users later bots copy.
+
+- **Track count no longer gives campaigns away.** Alone it is at the base rate on crude, medium
+  and takeover, and on llm (0.242 vs 0.250). On subtle it is still a little above (0.294 vs 0.265).
+  A likely source, not checked: cover plays copy real users' plays and so raise the counts of the
+  real tracks they copy.
+- **Subtle and llm are now at chance for the play-level discriminator**: AP below the base rate,
+  ROC-AUC below 0.5 (0.458 and 0.490), recall at 1% FPR near 0. A below-0.5 AUC means what the
+  model fits on training users does not carry to held-out users. The play-level D1 check no
+  longer separates these levels at all; the account-level D2 detector still does (below).
+- **Takeover is no longer trivial** (AP 0.821, from 1.000), but still easy: the hijacked account's
+  concentration on one artist gives it away (`user_artist_share` alone was 0.759 before the fix).
+  Crude and medium stay easy, as they are meant to.
+
+**D2 with the fix** (`python -m fakeplays.detector --levels mixed subtle --seeds 3 --spread-tracks`;
+`out/detector_spread.txt`, `out/detector_spread.csv`), Sep train / Oct test, mean of 3 seeds, old → new:
+
+| Level | Behavioral AP | Textual AP | Combined AP | Combined recall at 1% FPR | Combined stream recall | Base rate |
+|---|---|---|---|---|---|---|
+| subtle | 0.536 → 0.451 | 0.219 → 0.318 | 0.535 → 0.527 | 0.114 → 0.107 | 0.244 → 0.286 | 0.21 → 0.19 |
+| mixed | 0.838 → 0.794 | 0.578 → 0.610 | 0.974 → 0.980 | 0.916 → 0.957 | 0.965 → 0.996 | 0.22 → 0.23 |
+
+The D2 conclusions survive. On `mixed`, behavioral and textual still complement each other
+(recall at 1% FPR 0.557 and 0.443 alone, 0.957 combined). On `subtle` the detector is still weak
+(combined recall 0.107). Behavioral AP drops by 0.04–0.09 without the count leak. Textual AP
+rises: a campaign now has about 700 titles a month instead of 8, so the title model sees far more
+positives, and on subtle the text model now does better than chance (ROC-AUC 0.68, was 0.50).
+DistilBERT was not rerun.
+
+**Release.** [BENCHMARK.md](BENCHMARK.md) is the data card. `scripts/reproduce_d1.sh [TSV] [OUT]`
+checks the file's MD5, cuts the dev slice once and runs `fakeplays.run` for the `default`,
+`lighter` (`--share-quantile 0.9`) and `spread` variants, each with the AP of `log_track_count`
+alone (`--feature-ap`), then prints and saves the summary table. `FULL=1` adds the per-quarter
+full-scale run (not tested here). Tested on the dev slice: 14 minutes on the M1 for all three
+variants. The raw data and anything derived from it are not redistributed (non-commercial license).
+
+## Not in D1 yet
+
+- D3–D4 at full scale and with lighter bots.
+- The full-scale D1 table (`fakeplays.full`) has not been re-run with lighter bots, `takeover` or
+  `--spread-tracks` (`fakeplays.full` and `fakeplays.pairs` have no `--spread-tracks` flag yet).
+- D2 with `--spread-tracks` only on `mixed` and `subtle` on the dev slice; not with DistilBERT.
