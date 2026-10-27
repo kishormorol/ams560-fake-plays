@@ -136,9 +136,14 @@ def test_bert_full_scorer_on_cpu_reproduces_offline_scores(served_bert, tmp_path
     assert runs["fpr"].between(0, 1).all()
 
 
-def test_main_serves_a_month_pair_without_trigger_sweep(parts, tmp_path):
-    main(["--parts", str(parts), "--pair", "2008-01", "--level", "crude", "--out", str(tmp_path),
-          "--loads", "0.5", "--repeats", "1", "--duration", "0.2", "--trigger-loads"])
+def test_main_serves_a_month_pair_without_trigger_sweep(parts, tmp_path, capsys):
+    args = ["--parts", str(parts), "--pair", "2008-01", "--level", "crude", "--out", str(tmp_path),
+            "--loads", "0.5", "--repeats", "1", "--duration", "0.2", "--trigger-loads",
+            "--capacity-seconds", "0.3", "--fit-cache", str(tmp_path / "fit.pkl")]
+    main(args)
+    assert (tmp_path / "fit.pkl").exists() and "fit read from" not in capsys.readouterr().out
+    main(args)  # the second run reads the fit instead of refitting
+    assert "fit read from" in capsys.readouterr().out
     runs = pd.read_csv(tmp_path / "load_runs.csv")
     assert set(runs["policy"]) == {"static", "backpressure"} and set(runs["load"]) == {0.5}
     assert not (tmp_path / "pareto.csv").exists()

@@ -164,17 +164,19 @@ def ci95(values):
 
 def experiment(test, requests, cheap, full, loads, repeats, duration_s, workers=4,
                high_ms=50.0, policies=("static", "backpressure"), pool=None, base_rps=None,
-               deadlines=DEADLINES_MS, threads_per_worker=None, full_col="p_combined"):
+               deadlines=DEADLINES_MS, threads_per_worker=None, full_col="p_combined",
+               capacity_s=1.0):
     """One row per run: latency, full-scorer share, recall and deadline recall under load.
 
     Loads are fractions of ``base_rps`` (default: this pool's own measured capacity). With
     ``pool``, requests are scored in its child processes, which hold the same ``requests``.
     ``threads_per_worker`` caps BLAS/OpenMP threads per worker thread (``serving.native_threads``).
+    ``capacity_s`` is the capacity measurement window; it must be long against one request's cost.
     """
     thr_cheap = threshold_at_fpr(test["label"], test["p_behavioral"])
     thr_full = threshold_at_fpr(test["label"], test[full_col])
-    cap = capacity(workers, lambda i: full(requests[i % len(requests)]), pool=pool,
-                   threads_per_worker=threads_per_worker)["measured_rps"]
+    cap = capacity(workers, lambda i: full(requests[i % len(requests)]), seconds=capacity_s,
+                   pool=pool, threads_per_worker=threads_per_worker)["measured_rps"]
     base = base_rps or cap
     rows = []
     for load in loads:
@@ -252,13 +254,23 @@ def main(argv=None):
                    help="0.9 = lighter mimic bots (see inject._mimic_bots)")
     p.add_argument("--parts", help="per-quarter parts (fakeplays.full); with --pair, replaces --real")
     p.add_argument("--pair", help="train month of a month pair (YYYY-MM), as in fakeplays.pairs")
+    p.add_argument("--capacity-seconds", type=float, default=1.0,
+                   help="capacity measurement window; make it many times one request's cost")
+    p.add_argument("--fit-cache", help="cloudpickle file of the fit (test, models, requests): "
+                                       "read if it exists, else written after fitting")
     args = p.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     tpw = args.native_threads or None
 
     t0 = time.time()
-    if args.pair:
+    cache = Path(args.fit_cache) if args.fit_cache else None
+    if cache is not None and cache.exists():
+        import cloudpickle
+        with open(cache, "rb") as f:
+            test, models, requests = cloudpickle.load(f)
+        print(f"fit read from {cache} (a BERT title model in it is a CPU copy)", flush=True)
+    elif args.pair:
         from .pairs import inject_pair, load_pair
         real = load_pair(args.parts or "data/quarters", args.pair)
         labeled, split_at = inject_pair(real, args.pair, args.level, args.seed,
@@ -268,8 +280,13 @@ def main(argv=None):
         labeled = inject_monthly(pd.read_parquet(args.real), args.level, seed=args.seed,
                                  share_quantile=args.share_quantile)
         split_at = SPLIT_AT
-    test, models, requests = fit(labeled, args.seed, split_at, bert=args.bert)
-    del labeled
+    if cache is None or not cache.exists():
+        test, models, requests = fit(labeled, args.seed, split_at, bert=args.bert)
+        del labeled
+        if cache is not None:
+            import cloudpickle
+            with open(cache, "wb") as f:
+                cloudpickle.dump((test, models, requests), f)
     print(f"{args.level} (share quantile {args.share_quantile}, "
           f"{'pair ' + args.pair if args.pair else 'Sep-Oct 2008'}): {len(test)} test account-months, "
           f"{int(test['label'].sum())} bots; fit in {time.time() - t0:.0f}s", flush=True)
@@ -300,18 +317,18 @@ def main(argv=None):
 
     trig_reps = args.trigger_repeats or args.repeats
     common = dict(test=test, requests=requests, cheap=cheap, full=full, workers=args.workers,
-                  threads_per_worker=tpw, full_col=full_col)
+                  threads_per_worker=tpw, full_col=full_col, capacity_s=args.capacity_seconds)
     # Loads are relative to the thread pool's capacity for every backend.
     base = capacity(args.workers, lambda i: full(requests[i % len(requests)]),
-                    threads_per_worker=tpw)["measured_rps"]
-    print(f"thread capacity {base:.0f} rps: the reference for every load", flush=True)
+                    seconds=args.capacity_seconds, threads_per_worker=tpw)["measured_rps"]
+    print(f"thread capacity {base:.3g} rps: the reference for every load", flush=True)
     load_parts, trigger_parts = [], []
 
     def both(pool):
         runs = experiment(loads=tuple(args.loads), repeats=args.repeats, duration_s=args.duration,
                           pool=pool, base_rps=base, **common)
         backend = runs["backend"].iloc[0]
-        print(f"{backend}: own capacity {runs['capacity_rps'].iloc[0]:.0f} rps", flush=True)
+        print(f"{backend}: own capacity {runs['capacity_rps'].iloc[0]:.3g} rps", flush=True)
         load_parts.append(runs)
         for load in args.trigger_loads:
             for h in args.triggers:
