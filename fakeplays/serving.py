@@ -31,6 +31,7 @@ thread per child blocks on its pipe, which releases the GIL. Pass ``pool=`` to `
 """
 
 import collections
+import contextlib
 import functools
 import math
 import multiprocessing as mp
@@ -83,6 +84,20 @@ def make_scorer(cost_ms):
 def standin_scorers(cheap_ms=CHEAP_MS, full_ms=FULL_MS, n_requests=1):
     """``(cheap, full, requests)`` of stand-in scorers: a ``ProcessScorerPool`` factory."""
     return make_scorer(cheap_ms), make_scorer(full_ms), list(range(n_requests))
+
+
+def native_threads(n):
+    """Context capping BLAS/OpenMP threads in the *calling* thread at ``n`` (no-op for None).
+
+    OpenMP's limit is per thread, so each worker thread must set its own: one set in the main
+    thread does not reach threads started later. Without a cap, every sklearn predict call in
+    every worker opens its own OpenMP team; on the M1 that made the behavioral model ~6x slower
+    per request (9.3 vs 1.4 ms, measured 2026-10-26 on a loaded machine).
+    """
+    if n is None:
+        return contextlib.nullcontext()
+    from threadpoolctl import threadpool_limits
+    return threadpool_limits(n)
 
 
 def _process_worker(factory, conn, limit_threads):
@@ -178,7 +193,7 @@ def arrival_times(rate, duration_s, process="poisson", seed=0):
 
 def run(rate, duration_s, policy="static", workers=4, cheap=None, full=None, requests=None,
         high_ms=50.0, low_ms=10.0, max_queue=None, process="poisson", seed=0, detail=False,
-        pool=None):
+        pool=None, threads_per_worker=None):
     """Serve an open-loop stream at ``rate`` requests/s for ``duration_s`` and summarize it.
 
     ``policy`` is ``"static"`` (always the full scorer) or ``"backpressure"`` (cheap scorer while
@@ -191,7 +206,8 @@ def run(rate, duration_s, policy="static", workers=4, cheap=None, full=None, req
 
     With ``pool`` (a ``ProcessScorerPool``), requests are scored in its child processes:
     ``workers`` becomes the pool's size, ``cheap``/``full``/``requests`` are ignored and request
-    ``i`` is the child's request ``i % pool.n_requests``.
+    ``i`` is the child's request ``i % pool.n_requests``. ``threads_per_worker`` caps the
+    BLAS/OpenMP threads of each worker thread (see ``native_threads``; default: no cap).
     """
     if policy not in ("static", "backpressure"):
         raise ValueError(f"unknown policy {policy!r}")
@@ -210,6 +226,10 @@ def run(rate, duration_s, policy="static", workers=4, cheap=None, full=None, req
     used_full = np.zeros(n, dtype=bool)
 
     def worker(k):
+        with native_threads(threads_per_worker):
+            serve(k)
+
+    def serve(k):
         while True:
             with cond:
                 while not queue and not state["closed"]:
@@ -272,7 +292,7 @@ def run(rate, duration_s, policy="static", workers=4, cheap=None, full=None, req
     return summary
 
 
-def capacity(workers=4, full=None, seconds=1.0, pool=None):
+def capacity(workers=4, full=None, seconds=1.0, pool=None, threads_per_worker=None):
     """Measured throughput (requests/s) of the pool running the full scorer flat out.
 
     Measured, not computed as ``workers / service time``: with Python threads the GIL and shared
@@ -288,22 +308,24 @@ def capacity(workers=4, full=None, seconds=1.0, pool=None):
     else:
         full = full or make_scorer(FULL_MS)
         full_on = [full] * workers
-    for i in range(20):  # warm up
-        full_on[0](i)
-    t0 = time.perf_counter()
-    for i in range(20):
-        full_on[0](i)
-    service_s = (time.perf_counter() - t0) / 20
+    with native_threads(threads_per_worker):
+        for i in range(20):  # warm up
+            full_on[0](i)
+        t0 = time.perf_counter()
+        for i in range(20):
+            full_on[0](i)
+        service_s = (time.perf_counter() - t0) / 20
     count, stop = [0], time.perf_counter() + seconds
     lock = threading.Lock()
 
     def loop(k):
         i = k
-        while time.perf_counter() < stop:
-            full_on[k](i)
-            i += workers
-            with lock:
-                count[0] += 1
+        with native_threads(threads_per_worker):
+            while time.perf_counter() < stop:
+                full_on[k](i)
+                i += workers
+                with lock:
+                    count[0] += 1
     threads = [threading.Thread(target=loop, args=(k,)) for k in range(workers)]
     t0 = time.perf_counter()
     for t in threads:

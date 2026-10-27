@@ -40,7 +40,7 @@ from scipy import stats
 from sklearn.metrics import roc_curve
 
 from .detector import BEHAVIOR_FEATURES, FPR, SPLIT_AT, _logit, _score, account_text_scores, inject_monthly
-from .serving import ProcessScorerPool, capacity, run
+from .serving import ProcessScorerPool, capacity, native_threads, run
 
 DEADLINES_MS = (100, 500, 1000, 5000)
 
@@ -125,22 +125,25 @@ def ci95(values):
 
 def experiment(test, requests, cheap, full, loads, repeats, duration_s, workers=4,
                high_ms=50.0, policies=("static", "backpressure"), pool=None, base_rps=None,
-               deadlines=DEADLINES_MS):
+               deadlines=DEADLINES_MS, threads_per_worker=None):
     """One row per run: latency, full-scorer share, recall and deadline recall under load.
 
     Loads are fractions of ``base_rps`` (default: this pool's own measured capacity). With
     ``pool``, requests are scored in its child processes, which hold the same ``requests``.
+    ``threads_per_worker`` caps BLAS/OpenMP threads per worker thread (``serving.native_threads``).
     """
     thr_cheap = threshold_at_fpr(test["label"], test["p_behavioral"])
     thr_full = threshold_at_fpr(test["label"], test["p_combined"])
-    cap = capacity(workers, lambda i: full(requests[i % len(requests)]), pool=pool)["measured_rps"]
+    cap = capacity(workers, lambda i: full(requests[i % len(requests)]), pool=pool,
+                   threads_per_worker=threads_per_worker)["measured_rps"]
     base = base_rps or cap
     rows = []
     for load in loads:
         for policy in policies:
             for rep in range(repeats):
                 r = run(load * base, duration_s, policy, workers, cheap, full, requests=requests,
-                        high_ms=high_ms, low_ms=high_ms / 5, seed=rep, detail=True, pool=pool)
+                        high_ms=high_ms, low_ms=high_ms / 5, seed=rep, detail=True, pool=pool,
+                        threads_per_worker=threads_per_worker)
                 used, lat = r.pop("used_full"), r.pop("latency_ms")
                 rows.append({"load": load, "high_ms": high_ms, "rep": rep, "capacity_rps": cap,
                              "base_rps": base, **r,
@@ -187,25 +190,32 @@ def main(argv=None):
     p.add_argument("--triggers", type=float, nargs="+", default=[10.0, 25.0, 50.0, 100.0, 200.0])
     p.add_argument("--trigger-loads", type=float, nargs="+", default=[1.5])
     p.add_argument("--trigger-repeats", type=int, default=None, help="default: --repeats")
+    p.add_argument("--native-threads", type=int, default=1,
+                   help="BLAS/OpenMP threads per thread-pool worker; 0 = library default "
+                        "(process children always use 1)")
     args = p.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    tpw = args.native_threads or None
 
     labeled = inject_monthly(pd.read_parquet(args.real), args.level, seed=args.seed)
     test, models, requests = fit(labeled, args.seed)
     del labeled
     cheap, full = make_scorers(models)
-    for name, f in [("cheap", cheap), ("full", full)]:
-        t0 = time.perf_counter()
-        for r in requests[:200]:
-            f(r)
-        ms = (time.perf_counter() - t0) * 1000 / min(200, len(requests))
-        print(f"{name} scorer: {ms:.2f} ms per request (single thread)", flush=True)
+    with native_threads(tpw):
+        for name, f in [("cheap", cheap), ("full", full)]:
+            t0 = time.perf_counter()
+            for r in requests[:200]:
+                f(r)
+            ms = (time.perf_counter() - t0) * 1000 / min(200, len(requests))
+            print(f"{name} scorer: {ms:.2f} ms per request (single thread)", flush=True)
 
     trig_reps = args.trigger_repeats or args.repeats
-    common = dict(test=test, requests=requests, cheap=cheap, full=full, workers=args.workers)
+    common = dict(test=test, requests=requests, cheap=cheap, full=full, workers=args.workers,
+                  threads_per_worker=tpw)
     # Loads are relative to the thread pool's capacity for every backend.
-    base = capacity(args.workers, lambda i: full(requests[i % len(requests)]))["measured_rps"]
+    base = capacity(args.workers, lambda i: full(requests[i % len(requests)]),
+                    threads_per_worker=tpw)["measured_rps"]
     print(f"thread capacity {base:.0f} rps: the reference for every load", flush=True)
     load_parts, trigger_parts = [], []
 

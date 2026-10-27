@@ -101,6 +101,19 @@ def test_detail_has_latency_per_request_and_nan_when_dropped():
     assert not used[np.isnan(lat)].any()
 
 
+def test_threads_per_worker_caps_native_threads_in_each_worker():
+    import sklearn.ensemble  # noqa: F401  loads OpenMP, as the real scorers do
+    from threadpoolctl import threadpool_info
+    seen = []
+
+    def scorer(request):
+        seen.append([lib["num_threads"] for lib in threadpool_info()])
+    run(50, 0.2, workers=2, cheap=scorer, full=scorer, process="constant", threads_per_worker=1)
+    assert seen and all(counts for counts in seen)  # OpenMP is visible (8 threads by default)
+    assert all(n == 1 for counts in seen for n in counts)
+    assert capacity(2, scorer, seconds=0.1, threads_per_worker=1)["measured_rps"] > 0
+
+
 STANDIN = functools.partial(standin_scorers, 0.2, 2.0, 7)  # picklable factory for child processes
 
 
