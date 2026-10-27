@@ -151,8 +151,10 @@ def experiment(test, requests, cheap, full, loads, repeats, duration_s, workers=
 def summarize(runs, by=("load", "policy"), cols=None):
     cols = cols or ["p50_ms", "p99_ms", "full_share", "recall", "stream_recall", "fpr"]
     g = runs.groupby(list(by), sort=False)[cols]
-    mean, half = g.mean(), g.agg(ci95)
-    return mean.round(3).astype(str) + " ± " + half.round(3).astype(str)
+    mean, half = g.mean().round(3), g.agg(ci95).round(3)
+    # Built cell by cell: pandas' string dtype turns "x ± nan" (a single run) into a missing value.
+    return pd.DataFrame({c: [f"{m} ± {h}" for m, h in zip(mean[c], half[c])] for c in cols},
+                        index=mean.index)
 
 
 def pareto(runs, x="p99_ms", y="recall", by=("load",)):

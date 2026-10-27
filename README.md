@@ -116,6 +116,34 @@ binds. At 40 reviews: `top_combined` 0.39 / 0.45, `joint_uncertainty` 0.39 / 0.4
 `joint_uncertainty_auto` 0.50 / 0.54. The auto variant acted on 11 accounts both scorers rated at or
 above 0.9, all of them bots.
 
+**D3 thresholds tuned on held-out September scores** (`python -u -m fakeplays.review_tune`,
+`fakeplays/review_tune.py`). The joint policy's auto-flag threshold, auto-clear threshold and
+disagreement weight are picked on a calibration frame: September training account-months with
+out-of-fold behavioral, textual and stacked scores (the stacker is fit out of fold too), rebuilt
+with D2's own split and campaign-grouped folds. No October account or test user is in it (checked
+in code). Budgets are scaled to the calibration frame's size (40 → 48–55). The grid keeps the setting
+with the best mean bot recall over the four budgets whose auto-flags are at least 99% precise on the
+calibration frame. Then it is scored once on D2's October test scores
+(`out/scores_mixed_seed{0,1,2}.parquet`). Mixed level, mean of 3 seeds, bot / fake-stream recall:
+
+| Policy | 5 | 10 | 20 | 40 | Auto-flagged |
+|---|---|---|---|---|---|
+| top_combined | 0.054 / 0.104 | 0.108 / 0.178 | 0.216 / 0.288 | 0.432 / 0.507 | 0 |
+| joint_uncertainty (0.5 weight) | 0.054 / 0.055 | 0.108 / 0.109 | 0.216 / 0.221 | 0.432 / 0.432 | 0 |
+| joint_uncertainty_auto (0.9 / 0.1 / 0.5) | 0.163 / 0.267 | 0.217 / 0.322 | 0.325 / 0.433 | 0.541 / 0.645 | 10.3 |
+| joint_tuned | 0.322 / 0.403 | 0.376 / 0.457 | 0.485 / 0.566 | 0.692 / 0.760 | 25.3 |
+
+No policy took a false action on October in any seed (auto-flag included). The chosen settings were
+auto-flag 0.3 / 0.4 / 0.5, auto-clear 0.1 and weight 4 / 4 / 0 for seeds 0 / 1 / 2. The precision floor
+binds inside the grid: one step lower (0.25 / 0.3 / 0.4), auto-flag catches 2 / 6 / 1 real accounts on
+calibration. All of the gain comes from auto-flagging more accounts that both scorers agree on (25 vs 10
+per month, beyond the review budget). The auto-clear threshold changes nothing at these budgets. The
+disagreement weight moves calibration stream recall by at most 0.09, and not always upward.
+With the review budget fixed, the queue order still loses fake streams to `top_combined`. So the tuned
+policy wins by acting without review where both views agree, not by putting disagreement first. The
+lower thresholds leave less margin, and on another month their auto-flags may catch real accounts.
+Outputs: `out/review_tune/test_results.csv`, `grid.csv`, `chosen.csv`, log `out/review_tune.log`.
+
 **D4 serving** (Apple M1, 8 cores, 4 worker threads, stand-in scorers of 0.5 ms and 5 ms of CPU work;
 measured capacity 574 requests/s; latency from intended send time, so the load generator's lag counts):
 
