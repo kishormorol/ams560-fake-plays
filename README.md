@@ -8,13 +8,14 @@ checks whether the injections are too easy to spot.
 | Module | What it does |
 |---|---|
 | `fakeplays/data.py` | Loads a time window of Last.fm-1K, dropping (and counting) malformed rows |
-| `fakeplays/inject.py` | Adds bot campaigns at `crude` / `medium` / `subtle` / `mixed` / `llm`, plus generated track and artist titles |
+| `fakeplays/inject.py` | Adds bot campaigns at `crude` / `medium` / `subtle` / `mixed` / `llm` / `takeover`, plus generated track and artist titles |
 | `fakeplays/dilution.py` | Dollars each campaign diverts under pro-rata payout, checked against direct payouts |
 | `fakeplays/discriminator.py` | Benchmark-validity test: can a classifier tell injected plays from real ones? |
 | `fakeplays/run.py` | Runs all of the above and writes `out/` |
 | `fakeplays/detector.py` | D2: behavioral, textual and combined account-month scorers; Sep train, Oct test (`python -m fakeplays.detector --seeds 3`) |
 | `fakeplays/review.py` | D3: reviewer-budget policies (`top_combined` baseline vs `joint_uncertainty`) over D2's scores |
 | `fakeplays/full.py` | D1 over the whole file, one quarter at a time (`python -m fakeplays.full`) |
+| `fakeplays/pairs.py` | D2 on train/test month pairs across 2006–2009, read from the per-quarter parts (`python -m fakeplays.pairs`) |
 | `fakeplays/bert.py` | DistilBERT title model, the transformer textual variant of D2 (`--bert`) |
 | `fakeplays/live.py` | D4 with D2's fitted models: latency, recall under load, CIs, trigger sweep (`python -m fakeplays.live`) |
 | `fakeplays/serving.py` | D4 (reduced): open-loop load test of a threaded scorer pool with latency backpressure (`python -m fakeplays.serving`) |
@@ -44,9 +45,13 @@ Outputs: `real.parquet` (the slice), `injected_<level>.parquet` (injected plays 
 Every play has `user_id, ts (UTC), artist_id, artist, track_id, track`. Injected plays add
 `is_injected` (True), `campaign_id`, `campaign_track` (False for cover plays of real tracks) and
 `level`. Bot users are named `bot_<campaign>_<n>`; fake artists `fake_artist_<campaign>`.
-**Do not use those id prefixes as features**: they are labels in disguise.
+**Do not use those id prefixes as features**: they are labels in disguise. Exception: `takeover`
+plays carry the hijacked real account's own `user_id`, so the account mixes real and injected plays.
 
 ## Results: Sep–Oct 2008 slice
+
+These are the original (pre-2026-10-27) subtle bots. The default changed on 2026-10-27 (see
+"Lighter subtle bots" below); `--share-quantile 0 --replay-fraction 1` reproduces this table.
 
 `--start 2008-09-01 --end 2008-11-01`: 1,056,586 plays from 659 users; 10 campaigns per level
 of 5,000 campaign-track plays each; pool = $0.004 × real plays = $4,226. The discriminator is
@@ -193,7 +198,75 @@ AP and lifts recall at 1% FPR from 0.11 to 0.27. Subtle (Markov titles built fro
 hard for both. MPS kernels are not bit-for-bit deterministic, so BERT numbers can shift slightly
 between runs. Full log: `out/detector_bert.txt`.
 
+## Lighter subtle bots, LLM and takeover in D1, D2 across months (2026-10-27)
+
+Everything in this section uses the new injector defaults. The tables above (D2–D4 baselines,
+full scale, LLM, DistilBERT) used the original subtle bots and were not re-run.
+
+**Lighter subtle bots.** A mimic bot (`subtle`, `llm`, half of `mixed`) now draws its campaign share
+from the top decile of real users' top-artist shares (`SHARE_QUANTILE = 0.9`) instead of from all
+users. It still replays one real user's full volume and timing, and its concentration is a real
+user's, but a campaign needs half the bots and a sixth of the cover plays for the same dilution.
+`REPLAY_FRACTION` can also thin replayed plays; it is 1 by default because a thinned bot is more
+concentrated than any user it copies. `--share-quantile 0 --replay-fraction 1` (on `run` and
+`detector`) reproduces the old injector draw for draw. Grid on subtle, split 0: `out/subtle_grid.txt`.
+A few percent injected share is not reachable at fixed dilution: campaign plays alone are 4.5% of
+the slice, and real-looking concentration keeps cover plays at least about equal to campaign plays.
+
+D1, dev slice, 3 user splits (mean, range); `out/d1_v3/discriminator.csv`, `out/d1_v3/dilution.csv`:
+
+| Level | Bots per campaign | Cover plays per campaign | Dilution per campaign | Base rate | Discriminator AP | ROC-AUC | Recall at 1% FPR |
+|---|---|---|---|---|---|---|---|
+| subtle, old | 23.5 | 30,758 | $19.3 | 0.253 | 0.299 (0.282–0.317) | 0.553 | 0.035 |
+| subtle, new | 11.1 | 5,514 | $19.8 | 0.091 | 0.559 (0.529–0.577) | 0.808 | 0.436 |
+| mixed, old | 21.9 | 16,622 | $19.6 | 0.170 | 0.420 (0.404–0.435) | 0.630 | 0.248 |
+| mixed, new | 13.6 | 3,733 | $19.9 | 0.076 | 0.738 (0.708–0.789) | 0.895 | 0.645 |
+| llm, old | 22.3 | 35,023 | $19.3 | 0.275 | 0.310 (0.250–0.359) | 0.503 | 0.081 |
+| llm, new | 7.1 | 5,821 | $19.8 | 0.093 | 0.581 (0.485–0.700) | 0.708 | 0.489 |
+| takeover | 6.2 accounts | 0 | $19.9 | 0.045 | 1.000 (1.000–1.000) | 1.000 | 1.000 |
+
+(`llm, old`: `out/d1_old_llm/`.) Lighter bots are easier to tell apart: AP rises well above the
+lower base rate. Concentration is now the bots' tell, the price of fewer cover plays.
+
+D2, Sep train / Oct test, mean of 3 seeds (`out/detector_v3.txt`, `out/detector_v3.csv`):
+
+| Level | Behavioral AP | Textual AP | Combined AP | Combined recall at 1% FPR | Combined stream recall | Base rate |
+|---|---|---|---|---|---|---|
+| subtle, old → new | 0.536 → 0.777 | 0.219 → 0.064 | 0.535 → 0.769 | 0.114 → 0.317 | 0.244 → 0.443 | 0.21 → 0.087 |
+| mixed, old → new | 0.838 → 0.969 | 0.578 → 0.335 | 0.974 → 0.977 | 0.916 → 0.906 | 0.965 → 0.939 | 0.22 → 0.160 |
+| llm, old → new | 0.513 → 0.806 | 0.269 → 0.286 | 0.502 → 0.920 | 0.109 → 0.785 | 0.309 → 0.769 | 0.19 → 0.085 |
+| takeover | 0.659 | 0.100 | 0.688 | 0.336 | 0.383 | 0.092 |
+
+On `llm` the text model now adds real recall (combined 0.785 vs behavioral 0.530 at 1% FPR).
+
+**Account takeover (`takeover`).** No new accounts: each campaign hijacks real users (each at most
+once) and streams its tracks while the owner is idle (at least 30 minutes from any of the owner's
+plays), at the owner's own rhythm shifted by whole weeks. The campaign becomes a top-decile share of
+the account's plays. There are no cover plays; the owner's real listening plays that part. At the
+play level it is trivial to spot (AP 1.000), and the leak is the campaign tracks' play counts: each
+campaign track gets about 625 plays (median) from a handful of accounts, and only 1 of 300,531 real
+tracks has 500+ plays in the slice. `log_track_count` alone scores AP 1.000; the other features
+without it 0.900 (`user_artist_share` alone 0.759), split 0 (`out/takeover_features.txt`). The same
+count leak exists for every level; takeover just has no cover plays to hide it. At the account level
+(D2) the hijacked account-months are harder, AP 0.688, since most of their plays are the owner's.
+
+**D2 across months.** `python -m fakeplays.pairs` trains on one month and tests on the next, one pair
+per half-year, `mixed` level, 3 seeds each, campaigns sized at 0.47% of a month's plays (1,604–2,705
+campaign plays per campaign per month). Account base rate 0.147–0.263 by pair (more bots per user in
+the thinner 2006 months). Mean, min and max of the six per-pair means (`out/pairs/pairs_summary.csv`,
+per pair `out/pairs/pairs_by_month.csv`, per seed `out/pairs/pairs.csv`, log `out/pairs.txt`):
+
+| Scorer | AP mean (range) | ROC-AUC mean | Recall at 1% FPR mean (range) | Stream recall mean (range) |
+|---|---|---|---|---|
+| behavioral | 0.980 (0.973–0.989) | 0.994 | 0.877 (0.821–0.928) | 0.698 (0.579–0.768) |
+| textual | 0.320 (0.267–0.368) | 0.339 | 0.204 (0.159–0.263) | 0.515 (0.457–0.574) |
+| combined | 0.985 (0.967–0.999) | 0.997 | 0.928 (0.756–1.000) | 0.955 (0.848–1.000) |
+
+Pairs: 2006-04/05, 2006-10/11, 2007-04/05, 2007-10/11, 2008-04/05, 2009-01/02. The Sep–Oct 2008
+result holds across the file. Single seeds vary more: combined recall at 1% FPR fell to 0.404 once
+(2006-10, seed 1), so one seed per pair is not enough.
+
 ## Not in D1 yet
 
-- Bots hijacking real accounts. Subtle bots copy a real user's behavior but are new accounts.
-- D2–D4 at full scale (D1 runs on the whole file; the detector runs on Sep–Oct 2008).
+- D3–D4 at full scale and on the new defaults.
+- The full-scale D1 table (`fakeplays.full`) has not been re-run with the new defaults or `takeover`.
