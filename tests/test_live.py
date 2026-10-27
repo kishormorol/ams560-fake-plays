@@ -5,8 +5,9 @@ import pandas as pd
 import pytest
 
 from fakeplays.detector import inject_monthly
-from fakeplays.live import (ci95, experiment, fit, load_scorers, make_scorers, pareto,
-                            recall_under_load, save_scorers, threshold_at_fpr)
+from fakeplays.live import (child_rss_mb, ci95, experiment, fit, load_scorers, main, make_scorers,
+                            pareto, recall_under_load, save_scorers, scorer_cost_ms,
+                            threshold_at_fpr)
 from fakeplays.serving import ProcessScorerPool
 
 
@@ -89,3 +90,57 @@ def test_process_pool_reproduces_offline_scores(served, tmp_path):
     assert set(runs["backend"]) == {"process"} and (runs["base_rps"] == 20.0).all()
     assert (runs["recall_100ms"] <= runs["recall_5000ms"]).all()
     assert (runs["recall_5000ms"] <= runs["recall"]).all()
+
+
+def test_recall_reads_the_named_full_score_column():
+    test = pd.DataFrame({"label": [True, True, False], "fake_streams": [10, 30, 0],
+                         "p_behavioral": [0.1, 0.1, 0.1], "p_combined": [0.1, 0.1, 0.1],
+                         "p_combined_bert": [0.9, 0.1, 0.1]})
+    used = np.ones(3, bool)
+    assert recall_under_load(test, used, 0.5, 0.5)["recall"] == 0.0
+    out = recall_under_load(test, used, 0.5, 0.5, full_col="p_combined_bert")
+    assert out["recall"] == 0.5 and out["stream_recall"] == 0.25
+
+
+def test_scorer_cost_is_per_request():
+    calls = []
+    assert scorer_cost_ms(calls.append, list(range(10)), n=4) >= 0 and calls == [0, 1, 2, 3]
+
+
+@pytest.fixture(scope="module")
+def served_bert(real):
+    two_months = pd.concat([real, real.assign(ts=real["ts"] + pd.Timedelta(days=31))], ignore_index=True)
+    labeled = inject_monthly(two_months, "mixed", n_campaigns=4, streams_per_campaign=200, seed=0)
+    return fit(labeled, seed=0, split_at="2008-02-01", bert=True)
+
+
+def test_bert_full_scorer_on_cpu_reproduces_offline_scores(served_bert, tmp_path):
+    test, models, requests = served_bert
+    assert {"title", "stack", "title_bert", "stack_bert"} <= set(models)
+    models["title_bert"].to("cpu")  # fit on MPS when present; MPS and CPU kernels differ slightly
+    cheap, full = make_scorers(models, "bert")
+    rows = range(0, len(test), max(1, len(test) // 5))
+    for i in rows:
+        assert cheap(requests[i]) == pytest.approx(test.loc[i, "p_behavioral"])
+        assert full(requests[i]) == pytest.approx(test.loc[i, "p_combined_bert"], abs=2e-3)
+    path = tmp_path / "scorers.pkl"
+    save_scorers(path, models, requests, "bert")
+    with ProcessScorerPool(functools.partial(load_scorers, str(path)), workers=1) as pool:
+        assert all(r is not None and r > 100 for r in child_rss_mb(pool))
+        for i in rows:
+            assert pool.call(0, i, True) == pytest.approx(full(requests[i]), abs=1e-5)
+        runs = experiment(test, requests, cheap, full, loads=(0.5,), repeats=1, duration_s=0.3,
+                          pool=pool, base_rps=20.0, full_col="p_combined_bert", policies=("static",))
+    # A short run may hold no bot request, so check the false-positive rate, which needs real ones.
+    assert (runs["requests"] > 0).all() and (runs["full_share"] == 1).all()
+    assert runs["fpr"].between(0, 1).all()
+
+
+def test_main_serves_a_month_pair_without_trigger_sweep(parts, tmp_path):
+    main(["--parts", str(parts), "--pair", "2008-01", "--level", "crude", "--out", str(tmp_path),
+          "--loads", "0.5", "--repeats", "1", "--duration", "0.2", "--trigger-loads"])
+    runs = pd.read_csv(tmp_path / "load_runs.csv")
+    assert set(runs["policy"]) == {"static", "backpressure"} and set(runs["load"]) == {0.5}
+    assert not (tmp_path / "pareto.csv").exists()
+    costs = pd.read_csv(tmp_path / "costs.csv")
+    assert list(costs["scorer"]) == ["cheap", "full_ngram"]

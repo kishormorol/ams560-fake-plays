@@ -40,13 +40,28 @@ def load_pair(parts_dir, train_month):
     return df.sort_values(["ts", "user_id"], kind="stable").reset_index(drop=True)
 
 
+def campaign_streams(real, stream_share=STREAM_SHARE):
+    """Campaign plays per campaign per month for a two-month pair of ``real`` plays."""
+    return max(int(round(stream_share * len(real) / 2)), 50)
+
+
+def inject_pair(real, train_month, level, seed=0, n_campaigns=10, stream_share=STREAM_SHARE,
+                share_quantile=SHARE_QUANTILE):
+    """``(labeled, split_at)`` for one pair: campaigns injected per month, split at the test month.
+    D3 (``review_tune``) and D4 (``live``) read pairs through this, so they see D2's injection."""
+    labeled = inject_monthly(real, level, n_campaigns, campaign_streams(real, stream_share), seed=seed,
+                             share_quantile=share_quantile)
+    return labeled, f"{next_month(train_month)}-01"
+
+
 def run_pair(real, train_month, level, seed=0, n_campaigns=10, stream_share=STREAM_SHARE, bert=False,
              share_quantile=SHARE_QUANTILE):
     """D2 metrics for one pair: one row per scorer, plus the pair, level, seed and sizes."""
     test_month = next_month(train_month)
-    streams = max(int(round(stream_share * len(real) / 2)), 50)
-    labeled = inject_monthly(real, level, n_campaigns, streams, seed=seed, share_quantile=share_quantile)
-    test = _score(labeled, seed, split_at=f"{test_month}-01", bert=bert)
+    streams = campaign_streams(real, stream_share)
+    labeled, split_at = inject_pair(real, train_month, level, seed, n_campaigns, stream_share,
+                                    share_quantile)
+    test = _score(labeled, seed, split_at=split_at, bert=bert)
     return _table(test).assign(train_month=train_month, test_month=test_month, level=level,
                                seed=seed, real_plays=len(real), streams_per_campaign=streams,
                                train_accounts=test.attrs["train_accounts"],

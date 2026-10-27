@@ -1,17 +1,7 @@
 import pandas as pd
 import pytest
 
-from fakeplays.pairs import load_pair, next_month, run_pair
-
-
-@pytest.fixture(scope="module")
-def parts(real, tmp_path_factory):
-    """``real`` (Jan 2008) and copies a month and three months later, as per-quarter parts."""
-    root = tmp_path_factory.mktemp("quarters")
-    for days, q in [(0, "2008Q1"), (31, "2008Q1"), (91, "2008Q2")]:
-        (root / q).mkdir(exist_ok=True)
-        real.assign(ts=real["ts"] + pd.Timedelta(days=days)).to_parquet(root / q / f"part-{days:03d}.parquet")
-    return root
+from fakeplays.pairs import inject_pair, load_pair, next_month, run_pair
 
 
 def test_next_month_crosses_years():
@@ -36,3 +26,11 @@ def test_run_pair_scores_the_later_month(parts):
     assert (t["streams_per_campaign"] == round(0.03 * len(pair) / 2)).all()
     combined = t.set_index("scorer").loc["combined"]
     assert combined["average_precision"] > 2 * combined["test_bots"] / combined["test_accounts"]
+
+
+def test_inject_pair_splits_at_the_test_month(parts):
+    pair = load_pair(parts, "2008-01")
+    labeled, split_at = inject_pair(pair, "2008-01", "mixed", seed=0, n_campaigns=2, stream_share=0.03)
+    assert split_at == "2008-02-01"
+    months = labeled.loc[labeled["is_injected"], "ts"].dt.strftime("%Y-%m")
+    assert set(months) == {"2008-01", "2008-02"}

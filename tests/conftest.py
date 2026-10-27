@@ -25,3 +25,13 @@ def real():
     # as real slices (a resolution mismatch once hid a unit bug in the injector).
     df["ts"] = pd.to_datetime(df["ts"].dt.strftime("%Y-%m-%dT%H:%M:%SZ"), utc=True, format="%Y-%m-%dT%H:%M:%SZ")
     return df.sort_values(["ts", "user_id"]).reset_index(drop=True)
+
+
+@pytest.fixture(scope="session")
+def parts(real, tmp_path_factory):
+    """``real`` (Jan 2008) and copies a month and three months later, as per-quarter parts."""
+    root = tmp_path_factory.mktemp("quarters")
+    for days, q in [(0, "2008Q1"), (31, "2008Q1"), (91, "2008Q2")]:
+        (root / q).mkdir(exist_ok=True)
+        real.assign(ts=real["ts"] + pd.Timedelta(days=days)).to_parquet(root / q / f"part-{days:03d}.parquet")
+    return root

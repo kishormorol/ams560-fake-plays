@@ -3,8 +3,8 @@ import pandas as pd
 import pytest
 
 from fakeplays.detector import inject_monthly, split
-from fakeplays.review_tune import (DEFAULTS, calibration_scores, evaluate, grid_search, pick,
-                                   scale_budgets, tuned_policy)
+from fakeplays.review_tune import (DEFAULTS, calibration_scores, evaluate, grid_search, main, pick,
+                                   run_seed, scale_budgets, summarize, tuned_policy)
 
 
 def frame(pb, pt, label, prefix="u", seed=0):
@@ -79,3 +79,24 @@ def test_calibration_scores_are_out_of_fold_training_accounts(real):
     for col in ["p_behavioral", "p_textual", "p_combined"]:
         assert cal[col].between(0, 1).all()
     assert cal["label"].any() and not cal["label"].all()
+
+
+def test_run_seed_fits_test_scores_on_the_same_split(real):
+    two_months = pd.concat([real, real.assign(ts=real["ts"] + pd.Timedelta(days=31))], ignore_index=True)
+    labeled = inject_monthly(two_months, "mixed", n_campaigns=4, streams_per_campaign=200, seed=0)
+    res, params, table, info, test = run_seed(labeled, 0, "2008-02-01")
+    assert (test["month"] == "2008-02").all() and info["test_accounts"] == len(test)
+    assert set(params) == {"hi", "lo", "weight"} and len(res) == 16
+    with pytest.raises(ValueError):  # another seed's test users do not match this split
+        run_seed(labeled, 0, "2008-02-01", test=test.iloc[1:])
+    s = summarize(res.assign(seed=0))
+    assert list(s.columns) == ["recall", "stream_recall", "auto_flagged", "false_actions",
+                               "auto_false_actions"]
+
+
+def test_main_on_month_pairs_writes_scores_and_summaries(parts, tmp_path):
+    main(["--parts", str(parts), "--pairs", "2008-01", "--seeds", "1", "--out", str(tmp_path)])
+    res = pd.read_csv(tmp_path / "test_results.csv")
+    assert set(res["pair"]) == {"2008-01"} and set(res["seed"]) == {0}
+    assert (tmp_path / "scores_2008-01_seed0.parquet").exists()
+    assert (tmp_path / "summary.csv").exists() and (tmp_path / "chosen.csv").exists()

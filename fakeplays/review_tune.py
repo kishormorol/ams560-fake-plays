@@ -21,6 +21,11 @@ calibration frame: an auto-flag acts on an account with no human check, so its f
 the costly kind.
 
     python -u -m fakeplays.review_tune --real out/real.parquet --scores out/scores_mixed_seed{seed}.parquet
+
+**Other data.** ``--fit`` fits D2's test scores in-process (``detector.score_accounts``) instead of
+reading them; ``--pairs 2006-10 2007-10 ...`` runs on month pairs (``pairs.inject_pair``, implies
+``--fit``); ``--share-quantile 0.9`` and ``--level takeover`` give the lighter-bot and takeover
+variants. Results gain a ``pair`` column (the train month; ``2008-09`` for the dev slice).
 """
 
 import argparse
@@ -35,6 +40,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GroupKFold, cross_val_predict
 
 from .detector import BEHAVIOR_FEATURES, SPLIT_AT, _logit, _textual, behavior_features, split
+from .inject import SHARE_QUANTILE
 from .review import (AUTO_CLEAR, AUTO_FLAG, DISAGREE_WEIGHT, joint_uncertainty,
                      joint_uncertainty_auto, simulate, top_combined)
 
@@ -140,51 +146,103 @@ def evaluate(test, calibration, budgets=BUDGETS, grid=GRID):
     return pd.DataFrame(rows), params, table, cal_budgets
 
 
+def run_seed(labeled, seed, split_at=SPLIT_AT, test=None):
+    """Tune and test on one injected slice: ``evaluate`` plus the calibration frame's size.
+
+    ``test`` is D2's test scores for this seed; without it they are fit here with
+    ``detector.score_accounts`` (the same split, so the test users match the calibration's)."""
+    from .detector import score_accounts
+    cal = calibration_scores(labeled, seed, split_at)
+    if test is None:
+        test = score_accounts(labeled, seed, split_at)
+    if sorted(test["user_id"].unique()) != cal.attrs["test_users"]:
+        raise ValueError(f"seed {seed}: score file's users are not this seed's test split")
+    res, params, table, cal_budgets = evaluate(test, cal)
+    info = {"seed": seed, **params, "calibration_accounts": len(cal),
+            "calibration_bots": int(cal["label"].sum()), "test_accounts": len(test),
+            "test_bots": int(test["label"].sum()),
+            "calibration_budgets": " ".join(map(str, cal_budgets))}
+    return res, params, table, info, test
+
+
+def summarize(results):
+    """Mean over seeds (and pairs) per policy and budget; false actions summed."""
+    g = results.groupby(["policy", "budget"], sort=False)
+    return g[["recall", "stream_recall", "auto_flagged"]].mean().round(3).join(
+        g[["false_actions", "auto_false_actions"]].sum())
+
+
 def main(argv=None):
     from .detector import inject_monthly
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--real", default="out/real.parquet")
     p.add_argument("--scores", default="out/scores_mixed_seed{seed}.parquet",
                    help="D2 October test scores per seed ({seed} is filled in)")
+    p.add_argument("--fit", action="store_true",
+                   help="fit D2's test scores here instead of reading --scores (written to --out)")
+    p.add_argument("--parts", default="data/quarters", help="per-quarter parts, for --pairs")
+    p.add_argument("--pairs", nargs="*", default=[],
+                   help="train months of month pairs (fakeplays.pairs) instead of Sep-Oct 2008; implies --fit")
     p.add_argument("--level", default="mixed")
+    p.add_argument("--share-quantile", type=float, default=SHARE_QUANTILE,
+                   help="0.9 = lighter mimic bots (see inject._mimic_bots)")
     p.add_argument("--seeds", type=int, default=3)
     p.add_argument("--out", default="out/review_tune")
     args = p.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    real = pd.read_parquet(args.real)
+    fit_here = args.fit or bool(args.pairs)
     results, grids, chosen = [], [], []
     pd.set_option("display.width", 200)
-    for seed in range(args.seeds):
+
+    def slices():
+        """(pair label, seed, labeled, split_at) per run; one month pair in memory at a time."""
+        if not args.pairs:
+            real = pd.read_parquet(args.real)
+            for seed in range(args.seeds):
+                yield "2008-09", seed, inject_monthly(real, args.level, seed=seed,
+                                                      share_quantile=args.share_quantile), SPLIT_AT
+            return
+        from .pairs import inject_pair, load_pair
+        for month in args.pairs:
+            real = load_pair(args.parts, month)
+            for seed in range(args.seeds):
+                yield (month, seed, *inject_pair(real, month, args.level, seed,
+                                                 share_quantile=args.share_quantile))
+            del real
+
+    for pair, seed, labeled, split_at in slices():
         t0 = time.time()
-        labeled = inject_monthly(real, args.level, seed=seed)
-        cal = calibration_scores(labeled, seed)
-        test = pd.read_parquet(args.scores.format(seed=seed))
-        if sorted(test["user_id"].unique()) != cal.attrs["test_users"]:
-            raise ValueError(f"seed {seed}: score file's users are not this seed's test split")
-        res, params, table, cal_budgets = evaluate(test, cal)
-        results.append(res.assign(seed=seed))
-        grids.append(table.assign(seed=seed))
-        chosen.append({"seed": seed, **params, "calibration_accounts": len(cal),
-                       "calibration_bots": int(cal["label"].sum()), "test_accounts": len(test),
-                       "test_bots": int(test["label"].sum()),
-                       "calibration_budgets": " ".join(map(str, cal_budgets))})
-        print(f"\n== {args.level}, seed {seed}: {len(cal)} calibration account-months "
-              f"({int(cal['label'].sum())} bots), {len(test)} test ({int(test['label'].sum())} bots); "
-              f"calibration budgets {cal_budgets}; chosen {params}; {time.time() - t0:.0f}s")
+        test = None if fit_here else pd.read_parquet(args.scores.format(seed=seed))
+        res, params, table, info, test = run_seed(labeled, seed, split_at, test)
+        del labeled
+        if fit_here:
+            test.to_parquet(out / f"scores_{pair}_seed{seed}.parquet")
+        results.append(res.assign(pair=pair, seed=seed))
+        grids.append(table.assign(pair=pair, seed=seed))
+        chosen.append({"pair": pair, **info})
+        pd.concat(results).to_csv(out / "test_results.csv", index=False)  # keep partial results
+        print(f"\n== {args.level} (share quantile {args.share_quantile}), train month {pair}, seed {seed}: "
+              f"{info['calibration_accounts']} calibration account-months ({info['calibration_bots']} bots), "
+              f"{info['test_accounts']} test ({info['test_bots']} bots); calibration budgets "
+              f"[{info['calibration_budgets']}]; chosen {params}; {time.time() - t0:.0f}s", flush=True)
         print(res[["policy", "budget", "reviewed", "auto_flagged", "bots_caught", "false_actions",
-                   "recall", "stream_recall"]].round(3).to_string(index=False))
+                   "recall", "stream_recall"]].round(3).to_string(index=False), flush=True)
     results, grids, chosen = pd.concat(results), pd.concat(grids), pd.DataFrame(chosen)
     results.to_csv(out / "test_results.csv", index=False)
     grids.to_csv(out / "grid.csv", index=False)
     chosen.to_csv(out / "chosen.csv", index=False)
     print("\n== chosen settings")
     print(chosen.to_string(index=False))
-    print(f"\n== mean over {args.seeds} seeds, October test: bot recall / stream recall "
-          "(false actions summed)")
-    g = results.groupby(["policy", "budget"], sort=False)
-    summary = g[["recall", "stream_recall", "auto_flagged"]].mean().round(3).join(
-        g[["false_actions", "auto_false_actions"]].sum())
+    if results["pair"].nunique() > 1:
+        per_pair = results.groupby(["pair", "policy", "budget"], sort=False)[
+            ["recall", "stream_recall", "auto_flagged", "false_actions"]].mean()
+        per_pair.to_csv(out / "by_pair.csv")
+        print("\n== per pair, mean over seeds\n" + per_pair.round(3).to_string())
+    summary = summarize(results)
+    summary.to_csv(out / "summary.csv")
+    print(f"\n== mean over {len(chosen)} runs ({results['pair'].nunique()} pair(s) x {args.seeds} seeds), "
+          "test month: bot recall / stream recall (false actions summed)")
     print(summary.to_string())
 
 

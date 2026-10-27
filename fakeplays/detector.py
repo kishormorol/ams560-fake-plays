@@ -259,7 +259,8 @@ def _score(labeled, seed=0, split_at=SPLIT_AT, keep_models=False, bert=False):
     """Test account-months with all scores, including the ablations and the campaign id.
 
     With ``keep_models``, also return the fitted behavioral model, title model and stacker of
-    the full detector, for serving them (D4). ``bert`` adds the DistilBERT textual variant.
+    the full detector, for serving them (D4); with ``bert`` too, also the DistilBERT title model
+    and its stacker (``title_bert``, ``stack_bert``). ``bert`` adds the DistilBERT textual variant.
     """
     acc = split(labeled, seed, split_at)
     X = behavior_features(labeled)
@@ -307,6 +308,8 @@ def _score(labeled, seed=0, split_at=SPLIT_AT, keep_models=False, bert=False):
             np.c_[_logit(test["p_behavioral"]), _logit(p_test)])[:, 1]
         if name == "textual":
             models.update(title=title, stack=stack)
+        elif name == "textual_bert":
+            models.update(title_bert=title, stack_bert=stack)
     test.attrs["train_accounts"], test.attrs["train_bots"] = len(train), int(y.sum())
     return (test, models) if keep_models else test
 

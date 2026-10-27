@@ -22,6 +22,17 @@ request counts as missed.
 payloads once (``load_scorers``). Loads are fractions of the *thread* pool's measured capacity
 for both, so the two are compared at the same offered requests/s.
 
+**DistilBERT full scorer.** ``--bert`` fits D2 with the DistilBERT title model as well and serves
+the stacked BERT detector (behavioral + DistilBERT + its stacker) as the full scorer; recall uses the
+``p_combined_bert`` threshold. The model is fit on MPS when present and served on the CPU in every
+backend (``--bert-device``), with one torch thread per worker, so the thread and process pools run
+the same code. The single-request cost of cheap, full n-gram and full BERT scorers is printed and
+written to ``costs.csv``.
+
+**Other data.** ``--parts data/quarters --pair 2007-10`` serves a month pair (``pairs.inject_pair``)
+instead of the Sep-Oct 2008 slice; ``--share-quantile 0.9`` uses the lighter mimic bots. An empty
+``--trigger-loads`` skips the trigger sweep.
+
 **Pareto.** The trigger sweep runs backpressure at several triggers and loads on each backend;
 ``pareto`` marks, per load, the settings (backend x policy x trigger) that no other setting beats
 on both p99 and recall.
@@ -40,6 +51,7 @@ from scipy import stats
 from sklearn.metrics import roc_curve
 
 from .detector import BEHAVIOR_FEATURES, FPR, SPLIT_AT, _logit, _score, account_text_scores, inject_monthly
+from .inject import SHARE_QUANTILE
 from .serving import ProcessScorerPool, capacity, native_threads, run
 
 DEADLINES_MS = (100, 500, 1000, 5000)
@@ -51,9 +63,15 @@ def threshold_at_fpr(label, score, fpr_target=FPR):
     return float(thr[fpr <= fpr_target].min())
 
 
-def fit(labeled, seed=0, split_at=SPLIT_AT):
-    """Test account-months with offline scores, the fitted models, and one request per account."""
-    test, models = _score(labeled, seed, split_at, keep_models=True)
+# Full-scorer variants: title model -> (its key in D2's models, its stacker, its offline score column).
+FULL_SCORERS = {"ngram": ("title", "stack", "p_combined"),
+                "bert": ("title_bert", "stack_bert", "p_combined_bert")}
+
+
+def fit(labeled, seed=0, split_at=SPLIT_AT, bert=False):
+    """Test account-months with offline scores, the fitted models, and one request per account.
+    With ``bert``, D2 also fits the DistilBERT variant, so both full scorers can be served."""
+    test, models = _score(labeled, seed, split_at, keep_models=True, bert=bert)
     test = test.sample(frac=1, random_state=seed).reset_index(drop=True)  # mix bots into the stream
     plays = labeled[["user_id", "ts", "artist", "track"]]
     key = plays["user_id"] + "|" + plays["ts"].dt.strftime("%Y-%m")
@@ -63,9 +81,11 @@ def fit(labeled, seed=0, split_at=SPLIT_AT):
     return test, models, requests
 
 
-def make_scorers(models):
-    """``(cheap, full)``: behavioral-only and the full stacked detector, one request at a time."""
-    behavioral, title, stack = models["behavioral"], models["title"], models["stack"]
+def make_scorers(models, title_model="ngram"):
+    """``(cheap, full)``: behavioral-only and the full stacked detector, one request at a time.
+    ``title_model`` picks the full scorer's title model (``FULL_SCORERS``)."""
+    title_key, stack_key, _ = FULL_SCORERS[title_model]
+    behavioral, title, stack = models["behavioral"], models[title_key], models[stack_key]
 
     def cheap(request):
         return behavioral.predict_proba(request["x"])[0, 1]
@@ -77,31 +97,50 @@ def make_scorers(models):
     return cheap, full
 
 
-def save_scorers(path, models, requests):
-    """Write the fitted models and request payloads for ``load_scorers`` in child processes.
-    cloudpickle, because the title model is a closure that plain pickle cannot store."""
+def save_scorers(path, models, requests, title_model="ngram"):
+    """Write the models one full scorer needs and the request payloads, for ``load_scorers`` in
+    child processes. cloudpickle, because the n-gram title model is a closure that plain pickle
+    cannot store. A DistilBERT title model is written as a CPU copy (``bert.BertTitleScorer``)."""
     import cloudpickle
+    keep = ["behavioral", *FULL_SCORERS[title_model][:2]]
     with open(path, "wb") as f:
-        cloudpickle.dump({"models": models, "requests": requests}, f)
+        cloudpickle.dump({"models": {k: models[k] for k in keep}, "requests": requests,
+                          "title_model": title_model}, f)
 
 
 def load_scorers(path):
-    """``(cheap, full, requests)`` from a ``save_scorers`` file: a ``ProcessScorerPool`` factory."""
+    """``(cheap, full, requests)`` from a ``save_scorers`` file: a ``ProcessScorerPool`` factory.
+    A DistilBERT scorer gets one torch thread, like the BLAS cap the pool sets for each child."""
     import cloudpickle
     with open(path, "rb") as f:
         saved = cloudpickle.load(f)
-    return (*make_scorers(saved["models"]), saved["requests"])
+    title_model = saved.get("title_model", "ngram")
+    if title_model == "bert":
+        import torch
+        torch.set_num_threads(1)
+    return (*make_scorers(saved["models"], title_model), saved["requests"])
 
 
-def recall_under_load(test, used_full, thr_cheap, thr_full, latency_ms=None, deadlines=()):
+def scorer_cost_ms(scorer, requests, n=200):
+    """Mean wall-clock ms per request over the first ``n`` requests, one at a time."""
+    reqs = requests[:n]
+    t0 = time.perf_counter()
+    for r in reqs:
+        scorer(r)
+    return (time.perf_counter() - t0) * 1000 / len(reqs)
+
+
+def recall_under_load(test, used_full, thr_cheap, thr_full, latency_ms=None, deadlines=(),
+                      full_col="p_combined"):
     """Bot recall, fake-stream recall and false-positive rate over the requests of one run.
+    ``full_col`` is the full scorer's offline score column (``p_combined_bert`` for BERT).
 
     With ``latency_ms`` (per request, NaN if dropped), also ``recall_<d>ms`` and
     ``stream_recall_<d>ms`` for each deadline ``d``: flagged and answered within ``d`` ms.
     """
     idx = np.arange(len(used_full)) % len(test)
     label = test["label"].to_numpy(bool)[idx]
-    flagged = np.where(used_full, test["p_combined"].to_numpy()[idx] >= thr_full,
+    flagged = np.where(used_full, test[full_col].to_numpy()[idx] >= thr_full,
                        test["p_behavioral"].to_numpy()[idx] >= thr_cheap)
     streams = test["fake_streams"].to_numpy(float)[idx]
     out = {"recall": float(flagged[label].mean()),
@@ -125,7 +164,7 @@ def ci95(values):
 
 def experiment(test, requests, cheap, full, loads, repeats, duration_s, workers=4,
                high_ms=50.0, policies=("static", "backpressure"), pool=None, base_rps=None,
-               deadlines=DEADLINES_MS, threads_per_worker=None):
+               deadlines=DEADLINES_MS, threads_per_worker=None, full_col="p_combined"):
     """One row per run: latency, full-scorer share, recall and deadline recall under load.
 
     Loads are fractions of ``base_rps`` (default: this pool's own measured capacity). With
@@ -133,7 +172,7 @@ def experiment(test, requests, cheap, full, loads, repeats, duration_s, workers=
     ``threads_per_worker`` caps BLAS/OpenMP threads per worker thread (``serving.native_threads``).
     """
     thr_cheap = threshold_at_fpr(test["label"], test["p_behavioral"])
-    thr_full = threshold_at_fpr(test["label"], test["p_combined"])
+    thr_full = threshold_at_fpr(test["label"], test[full_col])
     cap = capacity(workers, lambda i: full(requests[i % len(requests)]), pool=pool,
                    threads_per_worker=threads_per_worker)["measured_rps"]
     base = base_rps or cap
@@ -147,7 +186,8 @@ def experiment(test, requests, cheap, full, loads, repeats, duration_s, workers=
                 used, lat = r.pop("used_full"), r.pop("latency_ms")
                 rows.append({"load": load, "high_ms": high_ms, "rep": rep, "capacity_rps": cap,
                              "base_rps": base, **r,
-                             **recall_under_load(test, used, thr_cheap, thr_full, lat, deadlines)})
+                             **recall_under_load(test, used, thr_cheap, thr_full, lat, deadlines,
+                                                 full_col)})
     return pd.DataFrame(rows)
 
 
@@ -175,6 +215,17 @@ def pareto(runs, x="p99_ms", y="recall", by=("load",)):
     return pd.concat([front(g) for _, g in m.groupby(list(by), sort=False)], ignore_index=True)
 
 
+def child_rss_mb(pool):
+    """Resident memory of each of the pool's child processes, in MB (via ``ps``)."""
+    import subprocess
+    out = []
+    for proc in pool._procs:
+        rss = subprocess.run(["ps", "-o", "rss=", "-p", str(proc.pid)], capture_output=True,
+                             text=True).stdout.strip()
+        out.append(round(int(rss) / 1024) if rss else None)
+    return out
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--real", default="out/real.parquet")
@@ -188,31 +239,68 @@ def main(argv=None):
     p.add_argument("--loads", type=float, nargs="+", default=[0.5, 0.9, 1.2, 1.5, 2.0],
                    help="fractions of the thread pool's measured capacity")
     p.add_argument("--triggers", type=float, nargs="+", default=[10.0, 25.0, 50.0, 100.0, 200.0])
-    p.add_argument("--trigger-loads", type=float, nargs="+", default=[1.5])
+    p.add_argument("--trigger-loads", type=float, nargs="*", default=[1.5],
+                   help="loads for the trigger sweep; none = skip it")
     p.add_argument("--trigger-repeats", type=int, default=None, help="default: --repeats")
     p.add_argument("--native-threads", type=int, default=1,
                    help="BLAS/OpenMP threads per thread-pool worker; 0 = library default "
                         "(process children always use 1)")
+    p.add_argument("--bert", action="store_true",
+                   help="fit the DistilBERT variant too and serve it as the full scorer")
+    p.add_argument("--bert-device", default="cpu", help="device the served BERT model runs on")
+    p.add_argument("--share-quantile", type=float, default=SHARE_QUANTILE,
+                   help="0.9 = lighter mimic bots (see inject._mimic_bots)")
+    p.add_argument("--parts", help="per-quarter parts (fakeplays.full); with --pair, replaces --real")
+    p.add_argument("--pair", help="train month of a month pair (YYYY-MM), as in fakeplays.pairs")
     args = p.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     tpw = args.native_threads or None
 
-    labeled = inject_monthly(pd.read_parquet(args.real), args.level, seed=args.seed)
-    test, models, requests = fit(labeled, args.seed)
+    t0 = time.time()
+    if args.pair:
+        from .pairs import inject_pair, load_pair
+        real = load_pair(args.parts or "data/quarters", args.pair)
+        labeled, split_at = inject_pair(real, args.pair, args.level, args.seed,
+                                        share_quantile=args.share_quantile)
+        del real
+    else:
+        labeled = inject_monthly(pd.read_parquet(args.real), args.level, seed=args.seed,
+                                 share_quantile=args.share_quantile)
+        split_at = SPLIT_AT
+    test, models, requests = fit(labeled, args.seed, split_at, bert=args.bert)
     del labeled
-    cheap, full = make_scorers(models)
+    print(f"{args.level} (share quantile {args.share_quantile}, "
+          f"{'pair ' + args.pair if args.pair else 'Sep-Oct 2008'}): {len(test)} test account-months, "
+          f"{int(test['label'].sum())} bots; fit in {time.time() - t0:.0f}s", flush=True)
+    title_model = "bert" if args.bert else "ngram"
+    full_col = FULL_SCORERS[title_model][2]
+    variants = [("cheap", make_scorers(models)[0], "-"), ("full_ngram", make_scorers(models)[1], "-")]
+    if args.bert:
+        import torch
+        bert_fit_device = str(models["title_bert"].device)
+        if bert_fit_device != args.bert_device:  # reference cost on the device it was fit on
+            variants.append((f"full_bert_{bert_fit_device}", make_scorers(models, "bert")[1], bert_fit_device))
+        models["title_bert"].to(args.bert_device)
+        if args.bert_device == "cpu":
+            torch.set_num_threads(1)  # one intra-op thread per worker thread, as in the children
+        variants.append((f"full_bert_{args.bert_device}", make_scorers(models, "bert")[1], args.bert_device))
+    costs = []
     with native_threads(tpw):
-        for name, f in [("cheap", cheap), ("full", full)]:
-            t0 = time.perf_counter()
-            for r in requests[:200]:
-                f(r)
-            ms = (time.perf_counter() - t0) * 1000 / min(200, len(requests))
+        for name, f, device in variants:
+            if device != "-" and device != str(models["title_bert"].device):
+                models["title_bert"].to(device)
+            ms = scorer_cost_ms(f, requests)
+            costs.append({"scorer": name, "ms_per_request": ms, "requests": min(200, len(requests))})
             print(f"{name} scorer: {ms:.2f} ms per request (single thread)", flush=True)
+    if args.bert:
+        models["title_bert"].to(args.bert_device)
+    pd.DataFrame(costs).to_csv(out / "costs.csv", index=False)
+    cheap, full = make_scorers(models, title_model)
 
     trig_reps = args.trigger_repeats or args.repeats
     common = dict(test=test, requests=requests, cheap=cheap, full=full, workers=args.workers,
-                  threads_per_worker=tpw)
+                  threads_per_worker=tpw, full_col=full_col)
     # Loads are relative to the thread pool's capacity for every backend.
     base = capacity(args.workers, lambda i: full(requests[i % len(requests)]),
                     threads_per_worker=tpw)["measured_rps"]
@@ -240,20 +328,22 @@ def main(argv=None):
             both(None)
             continue
         path = out / "scorers.pkl"
-        save_scorers(path, models, requests)
+        save_scorers(path, models, requests, title_model)
         with ProcessScorerPool(functools.partial(load_scorers, str(path)), args.workers) as pool:
+            print(f"process: {args.workers} children, RSS {child_rss_mb(pool)} MB", flush=True)
             both(pool)
 
     load_runs = pd.concat(load_parts, ignore_index=True)
-    trigger_runs = pd.concat(trigger_parts, ignore_index=True)
     load_runs.to_csv(out / "load_runs.csv", index=False)
-    trigger_runs.to_csv(out / "trigger_runs.csv", index=False)
-    static = load_runs[(load_runs["policy"] == "static") & load_runs["load"].isin(args.trigger_loads)]
-    candidates = pd.concat([static, trigger_runs], ignore_index=True)
-    front = pareto(candidates).merge(
-        pareto(candidates, y="recall_1000ms").rename(columns={"pareto": "pareto_1000ms"}),
-        on=["load", "backend", "policy", "high_ms", "p99_ms"])
-    front.to_csv(out / "pareto.csv", index=False)
+    if trigger_parts:
+        trigger_runs = pd.concat(trigger_parts, ignore_index=True)
+        trigger_runs.to_csv(out / "trigger_runs.csv", index=False)
+        static = load_runs[(load_runs["policy"] == "static") & load_runs["load"].isin(args.trigger_loads)]
+        candidates = pd.concat([static, trigger_runs], ignore_index=True)
+        front = pareto(candidates).merge(
+            pareto(candidates, y="recall_1000ms").rename(columns={"pareto": "pareto_1000ms"}),
+            on=["load", "backend", "policy", "high_ms", "p99_ms"])
+        front.to_csv(out / "pareto.csv", index=False)
 
     deadline_cols = [f"recall_{d}ms" for d in DEADLINES_MS]
     by = ("backend", "load", "policy")
@@ -266,11 +356,12 @@ def main(argv=None):
     print(summarize(load_runs, by, deadline_cols).to_string())
     print("\nfake-stream recall within a deadline")
     print(summarize(load_runs, by, [f"stream_{c}" for c in deadline_cols]).to_string())
-    print(f"\nbackpressure trigger sweep (low = high / 5), {trig_reps} runs per cell")
-    print(summarize(trigger_runs, ("backend", "load", "high_ms"),
-                    ["p99_ms", "full_share", "recall", "recall_1000ms"]).to_string())
-    print("\nPareto per load: mean p99 vs mean recall (pareto) and recall within 1 s (pareto_1000ms)")
-    print(front.round(3).to_string(index=False))
+    if trigger_parts:
+        print(f"\nbackpressure trigger sweep (low = high / 5), {trig_reps} runs per cell")
+        print(summarize(trigger_runs, ("backend", "load", "high_ms"),
+                        ["p99_ms", "full_share", "recall", "recall_1000ms"]).to_string())
+        print("\nPareto per load: mean p99 vs mean recall (pareto) and recall within 1 s (pareto_1000ms)")
+        print(front.round(3).to_string(index=False))
 
 
 if __name__ == "__main__":
