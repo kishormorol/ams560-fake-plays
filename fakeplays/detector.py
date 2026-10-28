@@ -211,6 +211,9 @@ def _textual(train_plays, score_plays, model, seed, return_model=False):
     else:
         score = _title_model(pos.dropna(), neg.dropna(), model == "ngram", seed)
     scores = account_text_scores(score, score_plays)
+    if model == "bert" and not return_model:
+        from .bert import release
+        release(score)  # an out-of-fold model is not needed again; free its GPU memory now
     return (scores, score) if return_model else scores
 
 
@@ -368,6 +371,7 @@ def main(argv=None):
     p.add_argument("--real", default="out/real.parquet")
     p.add_argument("--levels", nargs="+", default=["crude", "medium", "subtle"])
     p.add_argument("--seeds", type=int, default=1, help="injection + user-split seeds to run")
+    p.add_argument("--seed-start", type=int, default=0, help="first seed (to split seeds across processes)")
     p.add_argument("--split-at", default=SPLIT_AT)
     p.add_argument("--bert", action="store_true", help="add the DistilBERT textual variant")
     p.add_argument("--share-quantile", type=float, default=SHARE_QUANTILE,
@@ -381,7 +385,7 @@ def main(argv=None):
     pd.set_option("display.width", 200)
     tables = []
     for level in args.levels:
-        for seed in range(args.seeds):
+        for seed in range(args.seed_start, args.seed_start + args.seeds):
             t0 = time.time()
             labeled = inject_monthly(real, level, seed=seed, share_quantile=args.share_quantile,
                                      replay_fraction=args.replay_fraction,

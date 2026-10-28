@@ -3,8 +3,9 @@ import pandas as pd
 import pytest
 
 from fakeplays.detector import inject_monthly, split
-from fakeplays.review_tune import (DEFAULTS, calibration_scores, evaluate, grid_search, main, pick,
-                                   run_seed, scale_budgets, summarize, tuned_policy)
+from fakeplays.review_tune import (BUDGETS, DEFAULTS, calibration_scores, evaluate, grid_search, main,
+                                   pick, pooled_evaluation, pooled_thresholds, run_seed, scale_budgets,
+                                   summarize, tuned_policy)
 
 
 def frame(pb, pt, label, prefix="u", seed=0):
@@ -100,3 +101,44 @@ def test_main_on_month_pairs_writes_scores_and_summaries(parts, tmp_path):
     assert set(res["pair"]) == {"2008-01"} and set(res["seed"]) == {0}
     assert (tmp_path / "scores_2008-01_seed0.parquet").exists()
     assert (tmp_path / "summary.csv").exists() and (tmp_path / "chosen.csv").exists()
+
+
+def test_pick_margin_and_precision_floor():
+    table = grid_search(confident("m", 5), [5, 10])
+    base = pick(table)
+    assert pick(table, hi_margin=0.1)["hi"] == pytest.approx(base["hi"] + 0.1)
+    assert pick(table, hi_margin=1.0)["hi"] == 1.0
+    with pytest.raises(ValueError):
+        pick(table, hi_margin=-0.1)
+    # A floor of 1.0 admits only settings with no false auto-flag on the calibration frame.
+    strict = grid_search(confident("m", 5), [5, 10], min_auto_precision=1.0)
+    assert (strict.loc[strict["feasible"], "auto_false_actions"] == 0).all()
+    assert strict["feasible"].sum() <= table["feasible"].sum()
+    res, params, _, _ = evaluate(confident("t", 6), confident("c", 7), budgets=(5,), hi_margin=0.1)
+    assert params["hi"] >= 0.75  # 0.65 is the lowest feasible threshold in this frame
+
+
+def test_pooled_thresholds_leave_one_pair_out():
+    chosen = pd.DataFrame({"pair": ["a", "a", "b", "c"], "seed": [0, 1, 0, 0],
+                           "hi": [0.3, 0.5, 0.9, 0.4]})
+    assert pooled_thresholds(chosen, "max").tolist() == [0.9, 0.9, 0.5, 0.9]
+    assert pooled_thresholds(chosen, "median").tolist() == [0.65, 0.65, 0.4, 0.5]
+    with pytest.raises(ValueError):
+        pooled_thresholds(chosen[chosen["pair"] == "a"])
+
+
+def test_pooled_evaluation_reads_saved_scores(tmp_path):
+    chosen = []
+    for k, pair in enumerate(["2007-04", "2007-10"]):
+        confident(pair, 10 + k).to_parquet(tmp_path / f"scores_{pair}_seed0.parquet")
+        chosen.append({"pair": pair, "seed": 0, "hi": 0.65 + 0.2 * k, "lo": 0.1, "weight": 0.5})
+    pd.DataFrame(chosen).to_csv(tmp_path / "chosen.csv", index=False)
+    results, summary = pooled_evaluation(tmp_path)
+    assert set(results["policy"]) == {"pooled_max", "pooled_median"}
+    assert len(results) == 2 * 2 * len(BUDGETS)
+    # Each pair gets the other pair's threshold, not its own.
+    assert np.allclose(results.loc[results["pair"] == "2007-04", "hi"], 0.85)
+    assert np.allclose(results.loc[results["pair"] == "2007-10", "hi"], 0.65)
+    assert (tmp_path / "pooled_summary.csv").exists()
+    assert "pooled_max" in pd.read_csv(tmp_path / "chosen.csv").columns
+    assert list(summary.index.names) == ["policy", "budget"]

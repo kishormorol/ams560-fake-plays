@@ -10,6 +10,9 @@ Campaign size scales with the quarter: ``stream_share`` of its real plays per ca
 
     python -m fakeplays.full --tsv data/lastfm-1k/userid-timestamp-artid-artname-traid-traname.tsv \
         --parts data/quarters --out out/full
+
+``--levels``, ``--spread-tracks`` (the track-count leak fix) and ``--share-quantile`` (lighter
+bots) are passed to the injector, so the table can be rerun per variant.
 """
 
 import argparse
@@ -22,7 +25,7 @@ import pandas as pd
 from .data import COLUMNS
 from .dilution import dilution_report
 from .discriminator import discriminate
-from .inject import LEVELS, inject
+from .inject import LEVELS, SHARE_QUANTILE, inject
 
 
 def partition(tsv, parts_dir, chunksize=1_000_000):
@@ -50,12 +53,14 @@ def load_quarter(parts_dir, quarter):
     return df.sort_values(["ts", "user_id"], kind="stable").reset_index(drop=True)
 
 
-def run_quarter(real, quarter, stream_share=0.0047, n_campaigns=10, seed=0):
-    """One row per level: dilution per campaign and discriminator separability."""
+def run_quarter(real, quarter, stream_share=0.0047, n_campaigns=10, seed=0, levels=LEVELS,
+                **inject_kwargs):
+    """One row per level: dilution per campaign and discriminator separability.
+    ``inject_kwargs`` go to ``inject`` (``spread_tracks``, ``share_quantile``)."""
     streams = max(int(round(stream_share * len(real))), 100)
     rows = []
-    for level in LEVELS:
-        labeled = inject(real, level, n_campaigns, streams, seed=seed)
+    for level in levels:
+        labeled = inject(real, level, n_campaigns, streams, seed=seed, **inject_kwargs)
         dil = dilution_report(labeled)
         disc = discriminate(labeled, seed=seed)
         rows.append({"quarter": quarter, "level": level, "real_plays": len(real),
@@ -75,6 +80,11 @@ def main(argv=None):
     p.add_argument("--out", default="out/full")
     p.add_argument("--min-plays", type=int, default=100_000)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--levels", nargs="+", default=list(LEVELS))
+    p.add_argument("--spread-tracks", action="store_true",
+                   help="spread each campaign over tracks with real per-track play counts (inject.spread_tracks)")
+    p.add_argument("--share-quantile", type=float, default=SHARE_QUANTILE,
+                   help="0.9 = lighter mimic bots (see inject._mimic_bots)")
     args = p.parse_args(argv)
     parts, out = Path(args.parts), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -90,7 +100,8 @@ def main(argv=None):
             skipped.append((q, len(real)))
             continue
         t0 = time.time()
-        rows += run_quarter(real, q, seed=args.seed)
+        rows += run_quarter(real, q, seed=args.seed, levels=args.levels,
+                            spread_tracks=args.spread_tracks, share_quantile=args.share_quantile)
         pd.DataFrame(rows).to_csv(out / "quarters.csv", index=False)  # keep partial results
         print(f"{q}: {len(real):,} plays, {time.time() - t0:.0f}s", flush=True)
 

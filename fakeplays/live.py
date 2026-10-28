@@ -29,6 +29,14 @@ backend (``--bert-device``), with one torch thread per worker, so the thread and
 the same code. The single-request cost of cheap, full n-gram and full BERT scorers is printed and
 written to ``costs.csv``.
 
+**Title-score cache.** ``--title-cache`` turns on ``bert.BertTitleScorer``'s per-string cache: a
+request's strings that were scored before come from a dict, only new strings reach the model. The
+single-request cost is printed cold (empty cache) and warm (the same 200 requests again); the cache
+is then warmed on every test request once (a platform's steady state, where the month's catalog has
+been scored before) and the capacity and load runs are made warm. The warm-up pass's hit rate says
+how much of a cold stream repeats. The cache travels in ``scorers.pkl``, so process children start
+warm too. n-gram titles are not cached (13 ms a request does not need it).
+
 **Other data.** ``--parts data/quarters --pair 2007-10`` serves a month pair (``pairs.inject_pair``)
 instead of the Sep-Oct 2008 slice; ``--share-quantile 0.9`` uses the lighter mimic bots. An empty
 ``--trigger-loads`` skips the trigger sweep.
@@ -252,6 +260,8 @@ def main(argv=None):
     p.add_argument("--bert", action="store_true",
                    help="fit the DistilBERT variant too and serve it as the full scorer")
     p.add_argument("--bert-device", default="cpu", help="device the served BERT model runs on")
+    p.add_argument("--title-cache", action="store_true",
+                   help="with --bert: cache DistilBERT scores per string (cold and warm costs printed)")
     p.add_argument("--share-quantile", type=float, default=SHARE_QUANTILE,
                    help="0.9 = lighter mimic bots (see inject._mimic_bots)")
     p.add_argument("--parts", help="per-quarter parts (fakeplays.full); with --pair, replaces --real")
@@ -304,16 +314,33 @@ def main(argv=None):
         if args.bert_device == "cpu":
             torch.set_num_threads(1)  # one intra-op thread per worker thread, as in the children
         variants.append((f"full_bert_{args.bert_device}", make_scorers(models, "bert")[1], args.bert_device))
+        if args.title_cache:
+            full_bert = make_scorers(models, "bert")[1]
+            variants.append((f"full_bert_{args.bert_device}_cache_cold", full_bert, args.bert_device))
+            variants.append((f"full_bert_{args.bert_device}_cache_warm", full_bert, args.bert_device))
     costs = []
     with native_threads(tpw):
         for name, f, device in variants:
             if device != "-" and device != str(models["title_bert"].device):
                 models["title_bert"].to(device)
+            if name.endswith("_cache_cold"):
+                models["title_bert"].enable_cache()
             ms = scorer_cost_ms(f, requests)
             costs.append({"scorer": name, "ms_per_request": ms, "requests": min(200, len(requests))})
             print(f"{name} scorer: {ms:.2f} ms per request (single thread)", flush=True)
     if args.bert:
         models["title_bert"].to(args.bert_device)
+        if args.title_cache:  # warm the cache on every test request once, then count a cold pass
+            title = models["title_bert"].enable_cache()
+            t1 = time.time()
+            with native_threads(tpw):
+                for r in requests:
+                    account_text_scores(title, r["plays"])
+            st = title.cache_stats()
+            print(f"title cache warmed on {len(requests)} requests in {time.time() - t1:.0f}s: "
+                  f"{st['cached_strings']} strings, cold-stream hit rate {st['hit_rate']:.3f} "
+                  f"({st['hits']} hits, {st['misses']} misses)", flush=True)
+            pd.DataFrame([{"requests": len(requests), **st}]).to_csv(out / "title_cache.csv", index=False)
     pd.DataFrame(costs).to_csv(out / "costs.csv", index=False)
     cheap, full = make_scorers(models, title_model)
 

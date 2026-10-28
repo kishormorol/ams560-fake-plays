@@ -23,3 +23,10 @@ def test_run_quarter_scales_campaigns(real):
     assert [r["level"] for r in rows] == list(LEVELS)
     assert all(r["streams_per_campaign"] == max(round(0.05 * len(real)), 100) for r in rows)
     assert all(r["max_check_error"] < 1e-9 for r in rows)
+
+
+def test_run_quarter_levels_and_spread_tracks(real):
+    rows = run_quarter(real, "2008Q1", stream_share=0.05, n_campaigns=2, levels=["crude", "subtle"],
+                       spread_tracks=True)
+    assert [r["level"] for r in rows] == ["crude", "subtle"]
+    assert all(r["max_check_error"] < 1e-9 for r in rows)

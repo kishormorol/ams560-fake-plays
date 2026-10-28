@@ -681,9 +681,196 @@ alone (`--feature-ap`), then prints and saves the summary table. `FULL=1` adds t
 full-scale run (not tested here). Tested on the dev slice: 14 minutes on the M1 for all three
 variants. The raw data and anything derived from it are not redistributed (non-commercial license).
 
+## Finishing pass (2026-10-27, evening)
+
+Four items the midterm report listed as plans. Code: `fakeplays.full` gained `--levels`,
+`--spread-tracks` and `--share-quantile`; `fakeplays.review_tune` gained `--min-auto-precision`,
+`--hi-margin`, `pooled_evaluation` and `--pooled-only`; `bert.BertTitleScorer` gained a per-string
+score cache, switched on in `fakeplays.live` with `--title-cache`. Drivers: `scripts/finish_2026-10-27_a.sh` (two
+pipelines with 4 native threads each: D3 strict then the first DistilBERT runs; D1 full scale with the fix
+then llm/takeover) and `scripts/finish_2026-10-27_b.sh` (the remaining DistilBERT runs one at a time with
+the MPS memory settings, then D4 alone). The machine slept 14:14–15:34 with the lid
+closed, which froze the runs but did not affect any number (D4 ran afterwards, alone).
+
+### 1. D3: a threshold rule that holds the false-action rate across months
+
+The month-pair run above tuned the auto-flag threshold per run with a 99% precision floor on the
+training month and let 10 of 349 auto-flags hit real accounts. Two stricter rules, same six pairs,
+3 seeds, 18 runs, mixed level:
+
+- **Strict tuning** (`--min-auto-precision 1.0 --hi-margin 0.1`, `out/review_pairs_strict/`, log
+  `out/review_pairs_strict.log`): only settings with *no* false auto-flag on the training month are
+  admitted, and the chosen threshold is raised by 0.1. Chosen thresholds 0.4–0.65 (was 0.3–0.55).
+- **Pooled threshold** (`pooled_evaluation`; `--pooled-only out/review_pairs` re-tests the original
+  run from its saved scores, `out/review_pairs/pooled_*.csv`): each run keeps its own tuned queue
+  settings (`lo`, `weight`) but takes its auto-flag threshold from the *other* pairs' runs,
+  leave-one-pair-out, either their maximum or their median. No pair's own calibration sets its
+  threshold.
+
+Mean over the 18 runs, bot recall / fake-stream recall at each review budget; auto-flags and false
+actions summed over the runs:
+
+| Rule | 5 | 10 | 20 | 40 | Auto-flags | False actions |
+|---|---|---|---|---|---|---|
+| top_combined (baseline) | 0.058 / 0.115 | 0.117 / 0.200 | 0.234 / 0.333 | 0.468 / 0.559 | 0 | 0 |
+| joint, tuned per run, 0.99 floor (above) | 0.277 / 0.390 | 0.335 / 0.442 | 0.452 / 0.544 | 0.684 / 0.745 | 349 | 10 |
+| joint, strict tuning (1.0 floor + 0.1 margin) | 0.246 / 0.347 | 0.304 / 0.404 | 0.421 / 0.512 | 0.654 / 0.713 | 292 | 1 |
+| pooled max of the other pairs' thresholds (0.99-floor runs) | 0.242 / 0.343 | 0.301 / 0.401 | 0.418 / 0.509 | 0.650 / 0.709 | 285 | 0 |
+| pooled max (strict runs) | 0.216 / 0.311 | 0.275 / 0.369 | 0.391 / 0.478 | 0.624 / 0.676 | 244 | 0 |
+| pooled median (0.99-floor runs) | 0.273 / 0.384 | 0.332 / 0.440 | 0.449 / 0.545 | 0.681 / 0.748 | 345 | 12 |
+
+- **The pooled maximum removes every false action** on both sets of runs, at a cost of 0.03 of
+  recall at 40 reviews against per-run tuning (0.650 vs 0.684), and still 0.18 above the baseline.
+  It is the rule to deploy: the most conservative threshold any month's calibration asked for.
+- **Strict tuning nearly does** (1 false action, in one 2007-10 seed) at the same recall (0.654).
+- **The pooled median does not** (12 false actions): a central threshold inherits the optimistic
+  months.
+- The untuned 0.9 rule stays at 0.538 with none; its margin is bought with recall.
+
+### 2. D1 at full scale with the leak fix
+
+`python -u -m fakeplays.full --tsv ... --parts data/quarters --out out/full_spread --spread-tracks`
+(all six levels; log `out/full_spread.log`, table `out/full_spread/quarters.csv`). Same 17 quarters,
+19,076,903 plays, campaigns at 0.47% of each quarter, one seed and user split per quarter. About
+5× the default injector's run time (105–782 s per quarter with 4 threads), since a campaign now
+has about 1,400 tracks. Mean over quarters (min–max), default → spread where the default was run:
+
+| Level | Base rate | Discriminator AP | ROC-AUC | Recall at 1% FPR |
+|---|---|---|---|---|
+| crude | 0.045 | 1.000 → 1.000 (0.992–1.000) | 1.000 → 1.000 | 1.000 → 1.000 |
+| medium | 0.063 | 0.982 → 0.956 (0.466–1.000) | 0.999 → 0.997 | 0.940 → 0.939 |
+| subtle | 0.266 → 0.259 | 0.333 → 0.230 (0.154–0.372) | 0.508 → 0.457 | 0.090 → 0.022 |
+| mixed | 0.180 → 0.176 | 0.370 → 0.342 (0.206–0.581) | 0.576 → 0.612 | 0.198 → 0.155 |
+| llm | 0.268 → 0.264 | 0.339 → 0.230 (0.142–0.323) | 0.529 → 0.446 | 0.086 → 0.012 |
+| takeover | 0.045 | 0.991 → 0.742 (0.428–0.945) | 0.997 → 0.977 | 0.997 → 0.506 |
+
+The llm and takeover default rows come from a second pass, `--levels llm takeover --out
+out/full_llm_takeover` (log `out/full_llm_takeover.log`), since the original full-scale table
+predates both levels. Default llm at full scale: AP 0.339 (0.19–0.49) against base rate 0.268,
+where subtle had 0.333; takeover 0.991 (0.94–1.00), trivial through the track-count leak as on the
+dev slice.
+
+- **The dev-slice picture holds across the whole file.** With the fix, subtle and llm sit below
+  their base rates in every summary (AP 0.23 vs 0.26, ROC-AUC under 0.5): a play-level classifier
+  on these features no longer separates them in any period. Mixed keeps a behavioral tell from its
+  medium-behavior half (0.34 vs 0.18). Crude stays trivial; medium stays easy on average but has one
+  hard quarter (AP 0.47).
+- **Takeover is not trivial at full scale** (AP 0.74, range 0.43–0.95; 0.99 with the default
+  injector, and 1.000 → 0.821 on the dev slice). The spread between quarters comes from how many idle hijacked
+  accounts a quarter offers; artist concentration remains its tell.
+- Dilution shares are unchanged (0.45–0.47% of the pool per campaign), as the fix moves plays
+  between tracks and not between artists.
+
+### 3. D2 with DistilBERT and the leak fix
+
+`python -u -m fakeplays.detector --levels <level> --seeds 1 --seed-start <k> --bert --spread-tracks`
+per (level, seed), one process at a time (`out/detector_bert_spread_{mixed,llm}_s{0,1,2}.{txt,csv}`,
+combined in `out/detector_bert_spread.csv`; mixed seeds 0-1 come from the first serial run,
+`out/detector_bert_spread_mixed_s0s1.txt`). Sep train / Oct test, mean of 3 seeds. `subtle` was not
+run (text is at chance there with or without the fix; the n-gram result with the fix is above).
+
+Three changes were needed to run this at all on 8 GB: `fit_title_model` caps positives at 4,000
+(`max_positive`; a spread campaign has about 1,400 titles a month, so the fit saw 14,000 positives
+and took 50 minutes), each out-of-fold model is released from the GPU after scoring
+(`bert.release`; six fits per run otherwise exceeded 4 GB and the machine swapped), and the MPS
+allocator cache is emptied after each fit and scoring pass. Earlier BERT runs are unaffected: they
+never had more than a few hundred positives. Four runs in parallel on the shared GPU deadlocked
+(10.6 GB allocated); one at a time takes 34-42 minutes per run.
+
+| Level | Scorer | AP | ROC-AUC | Recall at 1% FPR | Stream recall at 1% FPR |
+|---|---|---|---|---|---|
+| mixed | behavioral | 0.794 | 0.872 | 0.557 | 0.595 |
+| mixed | textual (n-gram) | 0.610 | 0.697 | 0.442 | 0.488 |
+| mixed | combined (n-gram) | 0.980 | 0.983 | 0.957 | 0.997 |
+| mixed | textual_bert | 0.841 | 0.884 | 0.660 | 0.704 |
+| mixed | combined_bert | 0.978 | 0.981 | 0.961 | 1.000 |
+| llm | behavioral | 0.392 | 0.749 | 0.044 | 0.095 |
+| llm | textual (n-gram) | 0.816 | 0.909 | 0.461 | 0.390 |
+| llm | combined (n-gram) | 0.845 | 0.918 | 0.460 | 0.439 |
+| llm | textual_bert | 0.795 | 0.891 | 0.556 | 0.586 |
+| llm | combined_bert | 0.826 | 0.908 | 0.568 | 0.628 |
+
+- **Mixed: the D2 conclusion survives with DistilBERT too.** The n-gram rows reproduce the
+  `--spread-tracks` run above to the third decimal. DistilBERT lifts the text scorer alone (AP
+  0.61 → 0.84, where it was 0.58 → 0.65 with the default injector: a campaign now gives it about
+  1,400 titles a month to learn from), but the combined detector is saturated either way (recall
+  at 1% FPR 0.957 vs 0.961).
+- **llm with the fix is not a fair text test, and the table says so.** `spread_tracks` needs
+  about 1,400 distinct titles per campaign and the LLM pool has 299 (150 per month half), so
+  `inject.unique_titles` reuses each title with a version tag ("(Live)", "(Remix)", ...). About
+  nine in ten llm campaign titles then carry such a tag, far above the real rate, and a character
+  n-gram model reads the tag: text AP 0.27 → 0.82 and the n-gram now matches DistilBERT (0.80).
+  Behavioral AP falls to 0.39 (the fix removes the count leak, as on subtle). The honest llm
+  comparison stays the default-injector one in the section above (n-gram 0.27, DistilBERT 0.57);
+  a fair llm-with-fix run needs a title pool of a few thousand LLM-written names.
+
+### 4. D4: DistilBERT serving with a per-string score cache
+
+```
+python -u -m fakeplays.live --level mixed --bert --title-cache --backends thread process --loads 0.5 1.5 3 \
+    --capacity-seconds 5 --fit-cache out/live_bert_fit.pkl --out out/live_bert_cache
+```
+
+Same fit as the BERT serving section above (`out/live_bert_fit.pkl`: mixed, seed 0, 420 test
+account-months, 103 bots), served on the CPU with one torch thread per worker. Alone on the machine
+(`out/loadavg_finish.log`: 1-minute load never above 3.9, i.e. our own four workers). Log
+`out/live_bert_cache.log`, runs `out/live_bert_cache/load_runs.csv`, costs `costs.csv`, cache
+`title_cache.csv`.
+
+**Single-request cost** (one thread, first 200 test requests):
+
+| Scorer | ms per request |
+|---|---|
+| cheap (behavioral) | 1.1 |
+| full, n-gram title model | 22.2 |
+| full, DistilBERT, no cache | 2,180 |
+| full, DistilBERT, cache cold (filling over the 200 requests) | 1,492 |
+| full, DistilBERT, cache warm (same 200 again) | 6.6 |
+
+**Warm-up.** Scoring every test request once puts 120,857 distinct strings in the cache (507 s); on
+that cold stream, 49.6% of string lookups were hits (118,935 hits, 120,857 misses), so half of what a
+new account-month plays has already been scored for someone else. The load runs below are warm: the
+platform's steady state, where the month's catalog has been seen. The cache travels in
+`scorers.pkl` (286 MB), so process children start warm (RSS 341-349 MB each).
+
+**Capacity.** Thread pool 127-132 rps, process pool 362 rps (no cache: 0.64 and 0.62; n-gram: 43 and
+132). The warm BERT full scorer is cheaper than the n-gram one (6.6 vs 22 ms: a dict lookup per
+string against hashing character n-grams), so the whole detector runs faster with the cache than it
+did with n-gram titles.
+
+**Load × policy, 5 runs of 5 s** (loads relative to the thread capacity, 127 rps):
+
+| Backend | Load | Policy | p99 (ms) | Full share | Bot recall | Recall within 1 s |
+|---|---|---|---|---|---|---|
+| thread | 0.5× | static / bp | 59 / 78 | 1.00 / 1.00 | 0.96 / 0.96 | 0.96 / 0.96 |
+| thread | 1.5× | static | 2,107 ± 432 | 1.00 | 0.97 | 0.48 ± 0.11 |
+| thread | 1.5× | backpressure | 108 ± 42 | 0.63 | 0.81 | 0.81 ± 0.02 |
+| thread | 3× | static | 9,116 ± 376 | 1.00 | 0.96 | 0.10 ± 0.01 |
+| thread | 3× | backpressure | 137 ± 58 | 0.23 | 0.63 | 0.63 ± 0.02 |
+| process | 0.5× | static / bp | 29 / 30 | 1.00 / 1.00 | 0.96 / 0.96 | 0.96 / 0.96 |
+| process | 1.5× | static / bp | 22 / 22 | 1.00 / 1.00 | 0.97 / 0.97 | 0.97 / 0.97 |
+| process | 3× | static | 98 ± 50 | 1.00 | 0.96 | 0.96 |
+| process | 3× | backpressure | 55 ± 1 | 0.97 | 0.95 | 0.95 |
+
+- **The cache turns BERT serving into the n-gram picture.** Without it, p99 sat in the seconds at
+  every load and recall within 1 s was 0.07-0.65. With it, the thread pool behaves as the n-gram
+  thread pool did (static collapses past capacity: 0.10 within 1 s at 3×; backpressure keeps p99 near
+  100 ms and 0.63), and the process pool serves 3× the thread capacity with every request within
+  1 s (0.96 static, 0.95 backpressure).
+- **Backpressure trigger sweep at 1.5×** (`trigger_runs.csv`, `pareto.csv`): on threads, recall rises
+  with the trigger (10 ms: 0.75, 100 ms: 0.82) as p99 does (49 → 152 ms); on the process pool every
+  trigger gives 0.95-0.97 at p99 21-23 ms, and 10 ms and 50 ms are the Pareto settings.
+- **What the cache cannot do.** A cold miss still costs a model call: in the cold pass the first 200
+  requests averaged 1.5 s. A platform warms the catalog once and pays the model only for new
+  uploads, which is also where the campaign titles are; with GPU batching for the miss stream not
+  implemented, the warm numbers are the steady state and the cold ones the worst case.
+
 ## Not in D1 yet
 
 - D3–D4 at full scale and with lighter bots.
-- The full-scale D1 table (`fakeplays.full`) has not been re-run with lighter bots, `takeover` or
-  `--spread-tracks` (`fakeplays.full` and `fakeplays.pairs` have no `--spread-tracks` flag yet).
-- D2 with `--spread-tracks` only on `mixed` and `subtle` on the dev slice; not with DistilBERT.
+- The full-scale D1 table has not been re-run with lighter bots; `fakeplays.pairs` has no
+  `--spread-tracks` flag.
+- D2 with `--spread-tracks` and DistilBERT: `mixed` and `llm` only (no `subtle`), and the llm text
+  result is confounded by the version-tag reuse (section 3 above); a fair test needs a title pool
+  of a few thousand LLM-written names.
+- DistilBERT serving: GPU batching for the cache-miss stream.
