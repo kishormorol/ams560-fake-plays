@@ -258,12 +258,15 @@ def _logit(p):
     return np.log(p / (1 - p))
 
 
-def _score(labeled, seed=0, split_at=SPLIT_AT, keep_models=False, bert=False):
+def _score(labeled, seed=0, split_at=SPLIT_AT, keep_models=False, bert=False, extra=False):
     """Test account-months with all scores, including the ablations and the campaign id.
 
     With ``keep_models``, also return the fitted behavioral model, title model and stacker of
     the full detector, for serving them (D4); with ``bert`` too, also the DistilBERT title model
     and its stacker (``title_bert``, ``stack_bert``). ``bert`` adds the DistilBERT textual variant.
+    With ``extra``, also return the training account-months with their out-of-fold behavioral and
+    textual scores (``oof_behavioral``, ``oof_textual``) and the campaign-grouped folds, so another
+    signal can be stacked on the same folds (``fakeplays.graph``).
     """
     acc = split(labeled, seed, split_at)
     X = behavior_features(labeled)
@@ -311,9 +314,13 @@ def _score(labeled, seed=0, split_at=SPLIT_AT, keep_models=False, bert=False):
             np.c_[_logit(test["p_behavioral"]), _logit(p_test)])[:, 1]
         if name == "textual":
             models.update(title=title, stack=stack)
+            text_oof = oof
         elif name == "textual_bert":
             models.update(title_bert=title, stack_bert=stack)
     test.attrs["train_accounts"], test.attrs["train_bots"] = len(train), int(y.sum())
+    if extra:
+        return test, {"train": train.assign(oof_behavioral=beh_oof, oof_textual=text_oof),
+                      "folds": folds}
     return (test, models) if keep_models else test
 
 

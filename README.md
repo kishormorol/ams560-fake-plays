@@ -865,6 +865,55 @@ did with n-gram titles.
   uploads, which is also where the campaign titles are; with GPU batching for the miss stream not
   implemented, the warm numbers are the steady state and the cold ones the worst case.
 
+## Co-listening graph signal and published baselines (2026-11-25)
+
+`fakeplays/graph.py` (`python -m fakeplays.graph`), tests in `tests/test_graph.py`. Environment rebuilt
+on 2026-11-25 (`uv venv`, Python 3.12, scikit-learn 1.9.1, pandas 3.1.1; `out/real.parquet` rebuilt
+from `data/quarters` by `pairs.load_pair(..., "2008-09")`: 1,056,586 plays, 659 users, same as
+before). D2 mixed seed 0 reproduces exactly (`out/graph/repro_mixed_s0.txt`).
+
+**What it adds.** A third signal from the month's account x track graph, using every play and no
+labels: IDF-weighted cosine similarity to the nearest accounts (`max_sim`, `top5_sim`,
+`log_neighbors`) and track listener cohesion (`cohesive_share`, `rare_cohesion`). Gradient-boosted
+trees on these give the `graph` score, stacked with D2's out-of-fold behavioral and textual scores
+on D2's own campaign-grouped folds (`combined_graph`). Two published, unsupervised baselines:
+FRAUDAR (Hooi et al., KDD 2016; greedy peeling, 1/log(listeners + 5) column weights, 15 blocks,
+account score = block density) and Isolation Forest (Liu et al., ICDM 2008) on the 11 behavioral
+features. A new injection level, `all`, puts two campaigns of each of crude, medium, subtle, llm and
+takeover in every month, so nothing in it is built to favor combining signals. `--disjoint-tracks`
+is a graph-aware adversary: each campaign's tracks are dealt out so no two of its accounts share one.
+
+**Results, leak fixed (`--spread-tracks`), level `all`, recall at 1% FPR (AP), mean of 3 seeds:**
+
+| Setting | Isolation Forest | FRAUDAR | Behavioral | Behavior + text (D2) | + graph |
+|---|---|---|---|---|---|
+| Sep–Oct 2008 (`graph_spread.csv`) | 0.000 (0.192) | 0.000 (0.150) | 0.395 (0.679) | 0.454 (0.730) | **0.551 (0.849)** |
+| Six month pairs, 2006–09 (`graph_pairs.csv`) | 0.003 (0.201) | 0.000 (0.159) | 0.464 (0.710) | 0.479 (0.761) | **0.557 (0.866)** |
+| Graph-aware adversary, Sep–Oct (`graph_adversary.csv`) | 0.014 (0.199) | 0.000 (0.150) | 0.384 (0.659) | 0.434 (0.735) | **0.577 (0.850)** |
+
+- `combined_graph` beats `combined` on `all` in every seed on Sep–Oct, with and without the
+  adversary (6/6 on both recall and AP). On the six pairs, AP is higher in 18/18 runs and recall in
+  15/18 (2 ties, 1 loss); every pair's mean recall is higher (0.433–0.528 → 0.451–0.671). Dollar
+  recall at 1% FPR on the pairs: 0.545 → 0.628.
+- Other levels, leak fixed, recall (AP): mixed 0.957 → 0.964 (0.980 → 0.987); llm 0.460 → 0.530
+  (0.845 → 0.877); subtle 0.107 → 0.132 (0.527 → 0.681); takeover 0.638 → 0.626 (0.801 → 0.803, no
+  gain); crude and medium saturated.
+- Why it survives the adversary: subtle and llm bots replay a real user's listening, so each is a
+  near-twin of that user. Mean `max_sim` in October (`all`, seed 0): subtle 0.80, llm 0.83, real 0.15,
+  takeover 0.12; nearly the same under `--disjoint-tracks` (0.79, 0.82, 0.14). The graph signal
+  catches copying, not only a shared fake catalog. Not tested: bots blending several users' histories.
+- FRAUDAR: its densest block is always a core of about 370 heavy real listeners (13% bots). With
+  the original injector its second block is 40 bots and nothing else; with the leak fixed no block
+  is purely bots, so at 1% FPR it catches nothing.
+- **Without the leak fix the graph numbers are much higher** (`graph_default.csv`; e.g. subtle
+  0.114 → 0.471, takeover 0.336 → 0.951, all 0.463 → 0.794): eight campaign tracks with thousands of
+  plays each are trivial for a graph. Only the leak-fixed numbers should be quoted.
+- D3 reviewer queue (top-k by score, `*_review.csv`), recall at 40 reviews on `all`: by `combined`
+  0.501 vs `combined_graph` 0.570 (Sep–Oct); 0.551 vs 0.612 (six pairs). Equal at 5–20 reviews, where
+  both queues are all bots. Mixed: equal (0.431).
+- The graph needs the month's whole graph, so it is a batch check before payout, not a D4
+  per-request scorer.
+
 ## Not in D1 yet
 
 - D3–D4 at full scale and with lighter bots.
