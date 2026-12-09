@@ -191,9 +191,86 @@ def arrival_times(rate, duration_s, process="poisson", seed=0):
     return t[t < duration_s]
 
 
+def spike_times(base_rate, spike_rate, duration_s, spike_start_s, spike_len_s, seed=0):
+    """Intended send times of a Poisson stream at ``base_rate`` with a burst at ``spike_rate``
+    during ``[spike_start_s, spike_start_s + spike_len_s)`` (a piecewise-constant rate)."""
+    rng = np.random.default_rng(seed)
+    pieces, edges = [], [0.0, spike_start_s, spike_start_s + spike_len_s, duration_s]
+    for (a, b), r in zip(zip(edges[:-1], edges[1:]), (base_rate, spike_rate, base_rate)):
+        if b > a and r > 0:
+            k = rng.poisson(r * (b - a))
+            pieces.append(np.sort(rng.uniform(a, b, k)))
+    return np.concatenate(pieces) if pieces else np.zeros(0)
+
+
+class ReviewQueue:
+    """Human review downstream of the scorer, simulated online in the service's own clock.
+
+    Flagged requests join the queue when their score returns. Reviewers take ``rate`` cases per
+    second (a fixed team; one case every ``1/rate`` s), FIFO or highest score first
+    (``discipline="priority"``, D3's ``top_combined`` order). ``max_pending`` bounds the queue:
+    when it is full, the lowest-priority case (the newest, under FIFO) is dropped from review
+    (admission control). Service is advanced lazily to the time of each call, so the state the
+    backpressure trigger reads is the queue as it stands at that moment.
+    """
+
+    def __init__(self, rate, discipline="fifo", max_pending=None):
+        if rate <= 0:
+            raise ValueError("review rate must be positive")
+        if discipline not in ("fifo", "priority"):
+            raise ValueError(f"unknown discipline {discipline!r}")
+        self.rate, self.discipline, self.max_pending = rate, discipline, max_pending
+        self.pending = []          # (sort key, flag time, request index)
+        self.next_free = None      # time the reviewers can take their next case
+        self.reviewed = {}         # request index -> review start time
+        self.dropped = []
+        self.dropped_at = {}       # request index -> time it was dropped from the queue
+        self._seq = 0
+
+    def _key(self, score):
+        self._seq += 1
+        return (-score, self._seq) if self.discipline == "priority" else (self._seq,)
+
+    def advance(self, t):
+        import heapq
+        if self.next_free is None:
+            return
+        while self.pending and self.next_free <= t:
+            key, flagged_at, i = heapq.heappop(self.pending)
+            start = max(self.next_free, flagged_at)
+            if start > t:  # the case arrived after the reviewers freed up and t is earlier
+                heapq.heappush(self.pending, (key, flagged_at, i))
+                break
+            self.reviewed[i] = start
+            self.next_free = start + 1 / self.rate
+
+    def add(self, i, score, t):
+        import heapq
+        self.advance(t)
+        if self.next_free is None or (not self.pending and self.next_free < t):
+            self.next_free = t
+        heapq.heappush(self.pending, (self._key(score), t, i))
+        if self.max_pending is not None and len(self.pending) > self.max_pending:
+            worst = max(self.pending)  # FIFO: newest; priority: lowest score
+            self.pending.remove(worst)
+            heapq.heapify(self.pending)
+            self.dropped.append(worst[2])
+            self.dropped_at[worst[2]] = t
+
+    def wait_s(self, t):
+        """Expected wait of a case flagged now: backlog over the review rate."""
+        self.advance(t)
+        return len(self.pending) / self.rate
+
+    def backlog(self, t):
+        self.advance(t)
+        return len(self.pending)
+
+
 def run(rate, duration_s, policy="static", workers=4, cheap=None, full=None, requests=None,
         high_ms=50.0, low_ms=10.0, max_queue=None, process="poisson", seed=0, detail=False,
-        pool=None, threads_per_worker=None):
+        pool=None, threads_per_worker=None, send=None, flag=None, review=None,
+        review_high_s=None, drain_s=0.0):
     """Serve an open-loop stream at ``rate`` requests/s for ``duration_s`` and summarize it.
 
     ``policy`` is ``"static"`` (always the full scorer) or ``"backpressure"`` (cheap scorer while
@@ -208,15 +285,29 @@ def run(rate, duration_s, policy="static", workers=4, cheap=None, full=None, req
     ``workers`` becomes the pool's size, ``cheap``/``full``/``requests`` are ignored and request
     ``i`` is the child's request ``i % pool.n_requests``. ``threads_per_worker`` caps the
     BLAS/OpenMP threads of each worker thread (see ``native_threads``; default: no cap).
+
+    Reviewer coupling (D4 final). ``send`` replaces the Poisson schedule with explicit intended
+    send times (e.g. ``spike_times``). ``flag(i, score, use_full)`` decides whether request ``i``
+    goes to human review; flagged requests join ``review`` (a ``ReviewQueue``) when their score
+    returns. Policy ``"backpressure_review"`` degrades to the cheap scorer when the queueing delay
+    is above ``high_ms`` *or* the reviewers' expected wait is above ``review_high_s`` (and recovers
+    when both are below their low marks: ``low_ms`` and half of ``review_high_s``). After the last
+    request, reviewers keep working for ``drain_s`` more seconds of the service clock. With
+    ``detail``, the result also holds ``score``, ``flagged``, ``flag_time_s`` and
+    ``review_start_s`` (NaN if never reviewed).
     """
-    if policy not in ("static", "backpressure"):
+    if policy not in ("static", "backpressure", "backpressure_review"):
         raise ValueError(f"unknown policy {policy!r}")
+    if policy == "backpressure_review" and (review is None or review_high_s is None):
+        raise ValueError("backpressure_review needs review= and review_high_s=")
     if pool is not None:
         workers = pool.workers
     else:
         cheap = cheap or make_scorer(CHEAP_MS)
         full = full or make_scorer(FULL_MS)
-    send = arrival_times(rate, duration_s, process, seed)
+    if send is None:
+        send = arrival_times(rate, duration_s, process, seed)
+    send = np.asarray(send, float)
     n = len(send)
     items = requests if requests is not None else range(n)
 
@@ -224,6 +315,10 @@ def run(rate, duration_s, policy="static", workers=4, cheap=None, full=None, req
     state = {"degraded": False, "closed": False, "max_queue": 0, "dropped": 0}
     done = np.full(n, np.nan)
     used_full = np.zeros(n, dtype=bool)
+    scores = np.full(n, np.nan)
+    flagged = np.zeros(n, dtype=bool)
+    flag_time = np.full(n, np.nan)
+    start = time.perf_counter() + 0.01  # set before the workers start: the review clock reads it
 
     def worker(k):
         with native_threads(threads_per_worker):
@@ -237,24 +332,39 @@ def run(rate, duration_s, policy="static", workers=4, cheap=None, full=None, req
                 if not queue:
                     return
                 i, intended = queue.popleft()
-                if policy == "backpressure":
-                    wait_ms = (time.perf_counter() - intended) * 1000
-                    if wait_ms > high_ms:
+                if policy != "static":
+                    now = time.perf_counter()
+                    wait_ms = (now - intended) * 1000
+                    over = wait_ms > high_ms
+                    under = wait_ms < low_ms
+                    if policy == "backpressure_review":
+                        rw = review.wait_s(now - start)
+                        over = over or rw > review_high_s
+                        under = under and rw < review_high_s / 2
+                    if over:
                         state["degraded"] = True
-                    elif wait_ms < low_ms:
+                    elif under:
                         state["degraded"] = False
                 use_full = policy == "static" or not state["degraded"]
             if pool is not None:
-                pool.call(k, i % pool.n_requests, use_full)
+                s = pool.call(k, i % pool.n_requests, use_full)
             else:
-                (full if use_full else cheap)(items[i % len(items)])
-            done[i] = time.perf_counter()
+                s = (full if use_full else cheap)(items[i % len(items)])
+            t_done = time.perf_counter()
+            done[i] = t_done
             used_full[i] = use_full
+            scores[i] = s
+            if flag is not None and flag(i, s, use_full):
+                flagged[i] = True
+                flag_time[i] = t_done - start
+                if review is not None:
+                    with cond:
+                        review.add(i, float(s), t_done - start)
 
     threads = [threading.Thread(target=worker, args=(k,), daemon=True) for k in range(workers)]
     for t in threads:
         t.start()
-    start = time.perf_counter() + 0.01
+    start = max(start, time.perf_counter() + 0.01)  # never before the threads exist
     intended = start + send
     for i in range(n):
         delay = intended[i] - time.perf_counter()
@@ -286,9 +396,33 @@ def run(rate, duration_s, policy="static", workers=4, cheap=None, full=None, req
         "full_share": float(used_full[served].mean()) if served.any() else float("nan"),
         "max_queue": state["max_queue"], "dropped": state["dropped"],
     }
+    if flag is not None:
+        summary["flagged"] = int(flagged.sum())
+    if review is not None:
+        end_s = (float(np.nanmax(done)) - start if served.any() else duration_s) + drain_s
+        review.advance(end_s)
+        reviewed = np.full(n, np.nan)
+        for i, t in review.reviewed.items():
+            reviewed[i] = t
+        waits = reviewed - flag_time
+        ok = ~np.isnan(waits)
+        summary.update({
+            "reviewed": int(ok.sum()), "review_backlog_end": len(review.pending),
+            "review_dropped": len(review.dropped),
+            "review_wait_p50_s": float(percentile(waits[ok], 50)),
+            "review_wait_p95_s": float(percentile(waits[ok], 95)),
+            "review_wait_max_s": float(waits[ok].max()) if ok.any() else float("nan"),
+        })
     if detail:
         summary["used_full"] = used_full & served
         summary["latency_ms"] = (done - intended) * 1000
+        summary["score"] = scores
+        summary["flagged_mask"] = flagged
+        summary["flag_time_s"] = flag_time
+        summary["done_s"] = done - start
+        summary["intended_s"] = send.copy()
+        if review is not None:
+            summary["review_start_s"] = reviewed
     return summary
 
 
