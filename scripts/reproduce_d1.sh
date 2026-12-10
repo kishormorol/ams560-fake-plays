@@ -6,7 +6,7 @@
 # TSV defaults to data/lastfm-1k/userid-timestamp-artid-artname-traid-traname.tsv and OUT to
 # out/reproduce_d1. Environment:
 #   PY=.venv/bin/python            interpreter with the package's dependencies
-#   START=2008-09-01 END=2008-11-01  the dev slice (the README's D1 tables)
+#   START=2008-09-01 END=2008-11-01  the dev slice (the D1 tables in RESULTS.md)
 #   VARIANTS="default lighter spread"  which injector variants to run (see BENCHMARK.md)
 #   FULL=1                         also run D1 over the whole file, one quarter at a time
 #   PARTS=data/quarters            where FULL keeps its per-quarter parquet parts

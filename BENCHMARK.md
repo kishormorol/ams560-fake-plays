@@ -129,7 +129,7 @@ quarter parts on disk (about 1 GB).
 
 ## Results (dev slice)
 
-Mean over 3 user splits. The full tables, with ranges, bots and cover plays, are in the README.
+Mean over 3 user splits. The full tables, with ranges, bots and cover plays, are in RESULTS.md.
 
 Default injector, then `--spread-tracks` (`out/reproduce_d1/d1_table.csv`):
 
