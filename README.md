@@ -190,8 +190,7 @@ machine with other jobs are marked there.
 | Draft of the D2 report section | Neha Waghchoure | |
 | D3 daily review simulator | Sakshi Upadhyay | `review_daily.py`, `tests/test_review_daily.py`, `scripts/run_d3_daily.sh` |
 | D4 final serving benchmark: reviewer queue in the serving loop, 4× spike, reviewer-aware backpressure and priority queue, actioned recall, 3-axis Pareto, recall bound (260 runs), tests and figures | Taseen Mubassira | `d4final.py`, `serving.py` (ReviewQueue), `tests/test_review_queue.py`, `tests/test_d4final.py`, `scripts/d4_plots.py` |
-| Presentation slides | Md Kishor Morol, Vrisha Sujal Khandwala | |
-| Final report | Vrisha Sujal Khandwala | |
+| Reports and presentation slides | All members | |
 
 **License:** code to be released under a permissive license (to be confirmed by the group).
 Last.fm-1K © Òscar Celma, non-commercial research use only; not redistributed.
