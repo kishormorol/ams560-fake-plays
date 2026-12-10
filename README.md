@@ -187,7 +187,7 @@ machine with other jobs are marked there.
 |---|---|---|
 | D1 benchmark, data card, leak fix, graph signal | Md Kishor Morol | `data.py`, `inject.py`, `dilution.py`, `discriminator.py`, `run.py`, `full.py`, `graph.py`, `BENCHMARK.md`, `scripts/reproduce_d1.sh` |
 | D2 reproduction, ablations, month pairs, similarity extension | Vrisha Sujal Khandwala | `d2_similarity.py`, `tests/test_d2_similarity.py`; runs of `detector.py`, `bert.py`, `pairs.py` |
-| Draft of the D2 report section | Neha Waghchoure | |
+| Project idea, preliminary dataset EDA, draft of the D2 report section | Neha Waghchoure | |
 | D3 daily review simulator | Sakshi Upadhyay | `review_daily.py`, `tests/test_review_daily.py`, `scripts/run_d3_daily.sh` |
 | D4 final serving benchmark: reviewer queue in the serving loop, 4× spike, reviewer-aware backpressure and priority queue, actioned recall, 3-axis Pareto, recall bound (260 runs), tests and figures | Taseen Mubassira | `d4final.py`, `serving.py` (ReviewQueue), `tests/test_review_queue.py`, `tests/test_d4final.py`, `scripts/d4_plots.py` |
 | Reports and presentation slides | All members | |
